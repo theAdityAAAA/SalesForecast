@@ -1,3 +1,4 @@
+import os
 import pandas as pd
 import numpy as np
 from typing import Dict, List, Tuple, Optional, Any
@@ -25,9 +26,13 @@ from ml_models.ensemble_model import EnsembleModel
 
 logger = logging.getLogger(__name__)
 
+# include/config/ml_config.yaml, resolved from this file so it also works outside the
+# Airflow container (e.g. running the tests locally). Inside Astro it is the same file.
+DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "ml_config.yaml")
+
 
 class ModelTrainer:
-    def __init__(self, config_path: str = "/usr/local/airflow/include/config/ml_config.yaml"):
+    def __init__(self, config_path: str = DEFAULT_CONFIG_PATH):
         with open(config_path, 'r') as f:
             self.config = yaml.safe_load(f)
         
@@ -519,16 +524,9 @@ class ModelTrainer:
             
             self.mlflow_manager.end_run()
             
-            # Sync artifacts to S3
-            from utils.mlflow_s3_utils import MLflowS3Manager
-            
-            logger.info("Syncing artifacts to S3...")
+            # Artifacts are written straight to MinIO by MLflow (artifact root is s3://),
+            # so just verify they are there; re-uploading them would only duplicate files.
             try:
-                s3_manager = MLflowS3Manager()
-                s3_manager.sync_mlflow_artifacts_to_s3(current_run_id)
-                logger.info("✓ Successfully synced artifacts to S3")
-                
-                # Verify S3 artifacts after sync
                 from utils.s3_verification import verify_s3_artifacts, log_s3_verification_results
                 
                 logger.info("Verifying S3 artifact storage...")
@@ -546,9 +544,9 @@ class ModelTrainer:
                 log_s3_verification_results(verification_results)
                 
                 if not verification_results["success"]:
-                    logger.warning("S3 artifact verification failed after sync")
+                    logger.warning("S3 artifact verification failed")
             except Exception as e:
-                logger.error(f"Failed to sync artifacts to S3: {e}")
+                logger.error(f"Failed to verify artifacts in S3: {e}")
             
         except Exception as e:
             self.mlflow_manager.end_run(status="FAILED")

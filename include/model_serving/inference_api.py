@@ -1,3 +1,4 @@
+import os
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from pydantic import BaseModel, Field, validator
 from typing import List, Dict, Optional, Any
@@ -17,6 +18,10 @@ from data_validation.validators import DataValidator
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# include/config/ml_config.yaml, resolved from this file so it also works outside the
+# Airflow container (e.g. running the tests locally). Inside Astro it is the same file.
+DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "ml_config.yaml")
 
 
 class PredictionRequest(BaseModel):
@@ -50,7 +55,7 @@ class PredictionResponse(BaseModel):
 
 
 class ModelInferenceService:
-    def __init__(self, config_path: str = "/usr/local/airflow/include/config/ml_config.yaml"):
+    def __init__(self, config_path: str = DEFAULT_CONFIG_PATH):
         with open(config_path, 'r') as f:
             self.config = yaml.safe_load(f)
         

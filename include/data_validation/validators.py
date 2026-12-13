@@ -1,3 +1,4 @@
+import os
 import pandas as pd
 import numpy as np
 from typing import Dict, List, Tuple, Optional, Any
@@ -9,9 +10,13 @@ from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
+# include/config/ml_config.yaml, resolved from this file so it also works outside the
+# Airflow container (e.g. running the tests locally). Inside Astro it is the same file.
+DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "ml_config.yaml")
+
 
 class DataValidator:
-    def __init__(self, config_path: str = "/usr/local/airflow/include/config/ml_config.yaml"):
+    def __init__(self, config_path: str = DEFAULT_CONFIG_PATH):
         with open(config_path, 'r') as f:
             self.config = yaml.safe_load(f)
         

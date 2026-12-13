@@ -1,245 +1,218 @@
 """
-Simple predictor for sales forecasting
+Simple predictor for sales forecasting.
+
+Forecasts are made recursively, one day at a time: each predicted day is appended to the
+sales history, so the lag/rolling features of the next day are built from it. This matches
+how the models were trained (features only ever use days *before* the predicted day) and
+avoids the flat forecasts you get when every future day reuses the same lag values.
 """
 
-import pandas as pd
-import numpy as np
-from typing import Dict, Any
+import re
 import logging
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+
+try:
+    import holidays
+    _US_HOLIDAYS = holidays.US()
+except Exception:  # holidays is optional; without it no day is flagged as a holiday
+    _US_HOLIDAYS = None
 
 logger = logging.getLogger(__name__)
+
+_LAG_RE = re.compile(r"^sales_lag_(\d+)$")
+_ROLLING_RE = re.compile(r"^sales_rolling_(\d+)_(mean|std|min|max|median)$")
 
 
 class SimplePredictor:
     """Simple predictor that works with SimpleModelLoader"""
-    
+
     def __init__(self, model_loader):
         self.model_loader = model_loader
-        
-    def prepare_features(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Prepare features for prediction"""
-        # Ensure date column is datetime
-        df = df.copy()
-        if 'date' in df.columns:
-            df['date'] = pd.to_datetime(df['date'])
-            
-            # Extract time features
-            df['year'] = df['date'].dt.year
-            df['month'] = df['date'].dt.month
-            df['day'] = df['date'].dt.day
-            df['dayofweek'] = df['date'].dt.dayofweek
-            df['quarter'] = df['date'].dt.quarter
-            df['weekofyear'] = df['date'].dt.isocalendar().week
-            df['is_weekend'] = df['dayofweek'].isin([5, 6]).astype(int)
-            
-            # Add cyclical features
-            df['month_sin'] = np.sin(2 * np.pi * df['month'] / 12)
-            df['month_cos'] = np.cos(2 * np.pi * df['month'] / 12)
-            df['day_sin'] = np.sin(2 * np.pi * df['day'] / 31)
-            df['day_cos'] = np.cos(2 * np.pi * df['day'] / 31)
-            df['dayofweek_sin'] = np.sin(2 * np.pi * df['dayofweek'] / 7)
-            df['dayofweek_cos'] = np.cos(2 * np.pi * df['dayofweek'] / 7)
-            
-        # Add lag features if we have sales data
-        if 'sales' in df.columns:
-            # Multiple lag features
-            for lag in [1, 2, 3, 7, 14, 21, 30]:
-                df[f'sales_lag_{lag}'] = df['sales'].shift(lag)
-            
-            # Rolling statistics for different windows
-            for window in [3, 7, 14, 21, 30]:
-                df[f'sales_rolling_{window}_mean'] = df['sales'].rolling(window).mean()
-                df[f'sales_rolling_{window}_std'] = df['sales'].rolling(window).std()
-                df[f'sales_rolling_{window}_min'] = df['sales'].rolling(window).min()
-                df[f'sales_rolling_{window}_max'] = df['sales'].rolling(window).max()
-                df[f'sales_rolling_{window}_median'] = df['sales'].rolling(window).median()
-            
-            # Fill NaN values with appropriate defaults
-            sales_mean = df['sales'].mean()
-            for col in df.columns:
-                if 'sales_lag' in col or 'sales_rolling' in col:
-                    if 'std' in col:
-                        df[col] = df[col].fillna(0)
-                    else:
-                        df[col] = df[col].fillna(sales_mean)
-        
-        # Add default values for features that might be missing
-        if 'quantity_sold' not in df.columns:
-            df['quantity_sold'] = 100  # Default quantity
-        if 'profit' not in df.columns:
-            df['profit'] = 1000  # Default profit
-        if 'has_promotion' not in df.columns:
-            df['has_promotion'] = 0  # No promotion by default
-        if 'customer_traffic' not in df.columns:
-            df['customer_traffic'] = 500  # Default traffic
-        if 'is_holiday' not in df.columns:
-            df['is_holiday'] = 0  # Not holiday by default
-            
-        return df
-    
-    def predict(self, input_data: pd.DataFrame, model_type: str = 'ensemble', 
+
+    # ------------------------------------------------------------------ helpers
+    def _scaler(self):
+        scalers = self.model_loader.scalers or {}
+        # Training stores the fitted StandardScaler under 'standard'
+        return scalers.get("standard") or scalers.get("features")
+
+    def _training_means(self, feature_cols: List[str]) -> Dict[str, float]:
+        """Average value of every feature in the training data (from the fitted scaler).
+
+        Used for inputs the user can't provide, e.g. customer traffic or promotions,
+        so the model sees a typical value instead of an arbitrary constant.
+        """
+        scaler = self._scaler()
+        if scaler is None or not hasattr(scaler, "mean_"):
+            return {}
+        names = list(getattr(scaler, "feature_names_in_", feature_cols))
+        return {name: float(mean) for name, mean in zip(names, scaler.mean_)}
+
+    @staticmethod
+    def _clean_history(input_data: pd.DataFrame) -> Tuple[pd.DataFrame, Optional[str]]:
+        """One row per date for a single store, sorted by date."""
+        df = input_data.copy()
+        df["date"] = pd.to_datetime(df["date"]).dt.normalize()
+        df["sales"] = pd.to_numeric(df["sales"], errors="coerce")
+
+        store_id = None
+        if "store_id" in df.columns and df["store_id"].notna().any():
+            # If the file holds several stores, forecast the store of the most recent row
+            store_id = str(df.sort_values("date")["store_id"].dropna().iloc[-1])
+            df = df[df["store_id"].astype(str) == store_id]
+
+        agg = {"sales": "sum"}
+        for col in ("customer_traffic", "has_promotion"):
+            if col in df.columns:
+                agg[col] = "mean"
+        daily = df.groupby("date").agg(agg).dropna(subset=["sales"]).sort_index()
+        return daily, store_id
+
+    @staticmethod
+    def _date_features(date: pd.Timestamp) -> Dict[str, float]:
+        """Same calendar features as include/feature_engineering/feature_pipeline.py"""
+        return {
+            "year": date.year,
+            "month": date.month,
+            "day": date.day,
+            "dayofweek": date.dayofweek,
+            "quarter": date.quarter,
+            "weekofyear": date.isocalendar()[1],
+            "is_weekend": int(date.dayofweek >= 5),
+            "is_holiday": int(_US_HOLIDAYS is not None and date in _US_HOLIDAYS),
+            "month_sin": np.sin(2 * np.pi * date.month / 12),
+            "month_cos": np.cos(2 * np.pi * date.month / 12),
+            "day_sin": np.sin(2 * np.pi * date.day / 31),
+            "day_cos": np.cos(2 * np.pi * date.day / 31),
+            "dayofweek_sin": np.sin(2 * np.pi * date.dayofweek / 7),
+            "dayofweek_cos": np.cos(2 * np.pi * date.dayofweek / 7),
+        }
+
+    @staticmethod
+    def _history_features(history: List[float], feature_cols: List[str]) -> Dict[str, float]:
+        """Lag and rolling features computed from the days before the predicted day."""
+        feats = {}
+        fallback = float(np.mean(history))
+        for col in feature_cols:
+            lag_match = _LAG_RE.match(col)
+            if lag_match:
+                lag = int(lag_match.group(1))
+                feats[col] = history[-lag] if len(history) >= lag else fallback
+                continue
+            roll_match = _ROLLING_RE.match(col)
+            if roll_match:
+                window = np.asarray(history[-int(roll_match.group(1)):], dtype=float)
+                func = roll_match.group(2)
+                if func == "std":
+                    # pandas rolling std uses ddof=1 (training); a single value has no spread
+                    feats[col] = float(np.std(window, ddof=1)) if len(window) > 1 else 0.0
+                else:
+                    feats[col] = float(getattr(np, func)(window))
+        return feats
+
+    def _encode_store(self, store_id: Optional[str], warnings: List[str]) -> Optional[float]:
+        encoders = self.model_loader.encoders or {}
+        encoder = encoders.get("store_id")
+        if encoder is None:
+            return None
+        known = [str(s) for s in encoder.classes_]
+        if store_id not in known:
+            warnings.append(
+                f"Store '{store_id}' was not in the training data; using '{known[0]}' as its profile."
+            )
+            store_id = known[0]
+        return float(encoder.transform([store_id])[0])
+
+    # ------------------------------------------------------------------ public API
+    def predict(self, input_data: pd.DataFrame, model_type: str = "ensemble",
                 forecast_days: int = 30) -> Dict[str, Any]:
-        """Make predictions"""
+        """Forecast the next `forecast_days` days of sales from the historical input."""
         try:
             if not self.model_loader.loaded:
+                return {"success": False, "error": "Models not loaded"}
+
+            feature_cols = self.model_loader.feature_cols
+            if not feature_cols:
                 return {
-                    'success': False,
-                    'error': 'Models not loaded'
+                    "success": False,
+                    "error": "The training run has no feature_cols.pkl. Re-run the training DAG.",
                 }
-            
-            # Prepare historical data
-            historical_df = self.prepare_features(input_data)
-            
-            # Create future dates
-            last_date = pd.to_datetime(input_data['date']).max()
-            future_dates = pd.date_range(
-                start=last_date + pd.Timedelta(days=1),
-                periods=forecast_days,
-                freq='D'
+
+            daily, store_id = self._clean_history(input_data)
+            if daily.empty:
+                return {"success": False, "error": "No valid (date, sales) rows in the input data."}
+
+            warnings: List[str] = []
+            max_lookback = max(
+                [int(m.group(1)) for c in feature_cols for m in [_LAG_RE.match(c) or _ROLLING_RE.match(c)] if m]
+                or [1]
             )
-            
-            # Create future dataframe
-            future_df = pd.DataFrame({
-                'date': future_dates,
-                'store_id': input_data['store_id'].iloc[-1] if 'store_id' in input_data.columns else 'store_001'
-            })
-            
-            # Prepare features for future dates
-            future_df = self.prepare_features(future_df)
-            
-            # Use last known values for lag features
-            if len(historical_df) > 0 and 'sales' in historical_df.columns:
-                # Get recent sales values for lag features
-                recent_sales = historical_df['sales'].tail(30).values
-                sales_mean = historical_df['sales'].mean()
-                
-                # Set lag features based on historical data
-                for lag in [1, 2, 3, 7, 14, 21, 30]:
-                    if len(recent_sales) >= lag:
-                        future_df[f'sales_lag_{lag}'] = recent_sales[-lag]
+            if len(daily) < max_lookback:
+                warnings.append(
+                    f"Only {len(daily)} days of history given; the model uses up to {max_lookback} days. "
+                    "Missing history is filled with the average, so the forecast is less reliable."
+                )
+
+            means = self._training_means(feature_cols)
+            store_code = self._encode_store(store_id or "store_001", warnings)
+
+            # Exogenous inputs: use the user's recent values if supplied, else the training average
+            exog = {}
+            for col in ("customer_traffic", "has_promotion"):
+                if col in feature_cols:
+                    if col in daily.columns and daily[col].notna().any():
+                        exog[col] = float(daily[col].tail(28).mean())
                     else:
-                        future_df[f'sales_lag_{lag}'] = sales_mean
-                
-                # Set rolling statistics based on historical data
-                for window in [3, 7, 14, 21, 30]:
-                    if len(recent_sales) >= window:
-                        window_data = recent_sales[-window:]
-                        future_df[f'sales_rolling_{window}_mean'] = np.mean(window_data)
-                        future_df[f'sales_rolling_{window}_std'] = np.std(window_data)
-                        future_df[f'sales_rolling_{window}_min'] = np.min(window_data)
-                        future_df[f'sales_rolling_{window}_max'] = np.max(window_data)
-                        future_df[f'sales_rolling_{window}_median'] = np.median(window_data)
-                    else:
-                        future_df[f'sales_rolling_{window}_mean'] = sales_mean
-                        future_df[f'sales_rolling_{window}_std'] = 0
-                        future_df[f'sales_rolling_{window}_min'] = sales_mean
-                        future_df[f'sales_rolling_{window}_max'] = sales_mean
-                        future_df[f'sales_rolling_{window}_median'] = sales_mean
-            
-            # Handle categorical features (store_id)
-            if 'store_id' in future_df.columns and future_df['store_id'].dtype == 'object':
-                # If we have encoders, use them
-                if self.model_loader.encoders and 'store_id' in self.model_loader.encoders:
-                    try:
-                        # Transform store_id
-                        encoder = self.model_loader.encoders['store_id']
-                        # Handle unknown categories
-                        known_stores = list(encoder.classes_)
-                        future_df['store_id'] = future_df['store_id'].apply(
-                            lambda x: x if x in known_stores else known_stores[0]
-                        )
-                        encoded_stores = encoder.transform(future_df['store_id'])
-                        future_df['store_id'] = encoded_stores
-                    except Exception as e:
-                        logger.warning(f"Error encoding store_id: {e}")
-                        # Default to numeric encoding
-                        future_df['store_id'] = 1
-                else:
-                    # No encoder, convert to numeric
-                    # Extract numeric part if format is "store_XXX"
-                    if future_df['store_id'].str.contains('store_').any():
-                        future_df['store_id'] = future_df['store_id'].str.extract(r'(\d+)').astype(int)
-                    else:
-                        future_df['store_id'] = 1
-            
-            # Select features based on what the model expects
-            if self.model_loader.feature_cols:
-                # Use only features that exist in both the data and expected features
-                available_features = [col for col in self.model_loader.feature_cols 
-                                    if col in future_df.columns]
-                if len(available_features) < len(self.model_loader.feature_cols):
-                    # Add missing features with default values
-                    for col in self.model_loader.feature_cols:
-                        if col not in future_df.columns:
-                            # Special handling for categorical encoded features
-                            if col.startswith('store_'):
-                                future_df[col] = 0
-                            else:
-                                future_df[col] = 0
-                # Keep a DataFrame (with the training column names/order) for the scaler & models
-                X = future_df[self.model_loader.feature_cols].astype(float)
-            else:
-                # Fallback to basic features (exclude string columns)
-                feature_cols = ['year', 'month', 'day', 'dayofweek', 'quarter', 
-                               'is_weekend', 'sales_lag_1', 'sales_lag_7',
-                               'sales_rolling_mean_7', 'sales_rolling_std_7']
-                # Add any store_id encoded columns
-                store_cols = [col for col in future_df.columns if col.startswith('store_id_') and col != 'store_id']
-                feature_cols.extend(store_cols)
-                available_features = [col for col in feature_cols if col in future_df.columns]
-                X = future_df[available_features].values
-            
-            # Scale features with the scaler fitted during training. Training stores it as
-            # scalers['standard']; without this step the models see unscaled inputs.
-            scalers = self.model_loader.scalers or {}
-            scaler = scalers.get('standard') or scalers.get('features')
-            if scaler is not None:
-                try:
-                    X = pd.DataFrame(scaler.transform(X), columns=X.columns, index=X.index) \
-                        if isinstance(X, pd.DataFrame) else scaler.transform(X)
-                except Exception as e:
-                    logger.warning(f"Could not apply feature scaling: {e}")
-            
-            # Make predictions
-            predictions = np.asarray(self.model_loader.predict(X, model_type=model_type), dtype=float)
-            
-            # Scale predictions back if scaler is available
-            if self.model_loader.scalers and 'target' in self.model_loader.scalers:
-                try:
-                    predictions = self.model_loader.scalers['target'].inverse_transform(
-                        predictions.reshape(-1, 1)
-                    ).flatten()
-                except:
-                    logger.warning("Could not inverse transform predictions")
-            
-            # Create results dataframe
+                        exog[col] = means.get(col, 0.0)
+
+            scaler = self._scaler()
+            history = daily["sales"].astype(float).tolist()
+            last_date = daily.index.max()
+            future_dates = pd.date_range(last_date + pd.Timedelta(days=1), periods=forecast_days, freq="D")
+
+            predictions = []
+            for date in future_dates:
+                row = {**self._date_features(date), **self._history_features(history, feature_cols), **exog}
+                if store_code is not None:
+                    row["store_id"] = store_code
+                # Anything still missing (e.g. a feature added to training later): training average
+                X = pd.DataFrame([{c: row.get(c, means.get(c, 0.0)) for c in feature_cols}]).astype(float)
+                if scaler is not None:
+                    X = pd.DataFrame(scaler.transform(X), columns=feature_cols)
+                pred = float(np.asarray(self.model_loader.predict(X, model_type=model_type)).ravel()[0])
+                pred = max(pred, 0.0)  # sales can't be negative
+                predictions.append(pred)
+                history.append(pred)  # recursive: tomorrow's lags/rolling stats include today's forecast
+
+            predictions = np.asarray(predictions)
             results_df = pd.DataFrame({
-                'date': future_dates,
-                'predicted_sales': predictions,
-                'lower_bound': predictions * 0.9,  # Simple 10% confidence interval
-                'upper_bound': predictions * 1.1
+                "date": future_dates,
+                "predicted_sales": predictions,
+                # Simple +/-10% band around the forecast (not a statistical confidence interval)
+                "lower_bound": predictions * 0.9,
+                "upper_bound": predictions * 1.1,
             })
-            
-            # Calculate summary statistics
+
             summary = {
-                'total_predicted_sales': predictions.sum(),
-                'average_daily_sales': predictions.mean(),
-                'max_daily_sales': predictions.max(),
-                'min_daily_sales': predictions.min()
+                "total_predicted_sales": float(predictions.sum()),
+                "average_daily_sales": float(predictions.mean()),
+                "max_daily_sales": float(predictions.max()),
+                "min_daily_sales": float(predictions.min()),
             }
-            
+
             return {
-                'success': True,
-                'predictions': results_df,
-                'summary': summary,
-                'model_type': model_type
+                "success": True,
+                "predictions": results_df,
+                "summary": summary,
+                "model_type": model_type,
+                "store_id": store_id,
+                "warnings": warnings,
             }
-            
+
         except Exception as e:
             logger.error(f"Prediction error: {e}")
             import traceback
             logger.error(traceback.format_exc())
-            return {
-                'success': False,
-                'error': str(e)
-            }
+            return {"success": False, "error": str(e)}

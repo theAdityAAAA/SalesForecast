@@ -1,17 +1,23 @@
 # Astro Runtime includes the following pre-installed providers packages: https://www.astronomer.io/docs/astro/runtime-image-architecture#provider-packages
 
+# --- Pinned: must match ui/requirements.txt -----------------------------------------
+# Models, scalers and encoders are pickled here (Airflow) and unpickled in the Streamlit
+# UI, so these libraries must be the same versions on both sides. Change them together.
+numpy==2.2.*
+scikit-learn==1.6.*
+xgboost==2.1.*
+lightgbm==4.6.*
+joblib==1.4.*
+mlflow==3.1.*
+# -------------------------------------------------------------------------------------
+
 # ML and Data Processing
 pandas
-numpy
 scipy
-scikit-learn
-xgboost
-lightgbm
 prophet
 statsmodels
 
-# MLflow for experiment tracking
-mlflow
+# MLflow artifact storage (MinIO / S3)
 boto3
 
 # Data validation
@@ -45,10 +51,6 @@ pytest
 # Additional utilities
 python-dotenv
 pyyaml
-joblib
 optuna
 shap
 holidays
-
-# UI
-streamlit

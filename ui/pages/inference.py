@@ -171,6 +171,8 @@ if st.session_state.models_loaded:
                 
                 if results['success']:
                     st.success("✅ Forecast generated successfully!")
+                    for warning in results.get('warnings', []):
+                        st.warning(warning)
                     
                     # Display summary metrics
                     col1, col2, col3 = st.columns(3)
@@ -237,7 +239,7 @@ if st.session_state.models_loaded:
                         fill='tonexty',
                         mode='lines',
                         line_color='rgba(0,255,0,0)',
-                        name='Confidence Interval'
+                        name='±10% range'
                     ))
                 
                     fig.update_layout(

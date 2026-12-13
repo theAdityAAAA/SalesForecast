@@ -1,3 +1,4 @@
+import os
 import pandas as pd
 import numpy as np
 from typing import List, Dict, Tuple, Optional
@@ -8,9 +9,13 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# include/config/ml_config.yaml, resolved from this file so it also works outside the
+# Airflow container (e.g. running the tests locally). Inside Astro it is the same file.
+DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "ml_config.yaml")
+
 
 class FeatureEngineer:
-    def __init__(self, config_path: str = "/usr/local/airflow/include/config/ml_config.yaml"):
+    def __init__(self, config_path: str = DEFAULT_CONFIG_PATH):
         with open(config_path, 'r') as f:
             self.config = yaml.safe_load(f)
         
@@ -160,7 +165,9 @@ class FeatureEngineer:
                 else:
                     # For other features, use mean
                     df[col] = df[col].fillna(df[col].mean())
-        
+                # A column that is entirely empty has no mean (NaN), so fall back to 0
+                df[col] = df[col].fillna(0)
+
         return df
     
     def select_features(self, df: pd.DataFrame, target_col: str,

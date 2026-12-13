@@ -16,9 +16,13 @@ from .service_discovery import get_mlflow_endpoint, get_minio_endpoint
 
 logger = logging.getLogger(__name__)
 
+# include/config/ml_config.yaml, resolved from this file so it also works outside the
+# Airflow container (e.g. running the tests locally). Inside Astro it is the same file.
+DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "ml_config.yaml")
+
 
 class MLflowManager:
-    def __init__(self, config_path: str = "/usr/local/airflow/include/config/ml_config.yaml"):
+    def __init__(self, config_path: str = DEFAULT_CONFIG_PATH):
         with open(config_path, 'r') as f:
             self.config = yaml.safe_load(f)
         
@@ -110,22 +114,10 @@ class MLflowManager:
         mlflow.log_figure(figure, artifact_file)
     
     def end_run(self, status: str = "FINISHED"):
-        # Get run ID before ending
-        run = mlflow.active_run()
-        run_id = run.info.run_id if run else None
-        
+        # No extra S3 sync needed: the MLflow server's artifact root is s3://mlflow-artifacts,
+        # so every log_artifact() call already writes straight to MinIO.
         mlflow.end_run(status=status)
         logger.info("Ended MLflow run")
-        
-        # Sync artifacts to S3 after run ends
-        if run_id and status == "FINISHED":
-            try:
-                from utils.mlflow_s3_utils import MLflowS3Manager
-                s3_manager = MLflowS3Manager()
-                s3_manager.sync_mlflow_artifacts_to_s3(run_id)
-                logger.info(f"Synced artifacts to S3 for run {run_id}")
-            except Exception as e:
-                logger.warning(f"Failed to sync artifacts to S3: {e}")
     
     def get_best_model(self, metric: str = "ensemble_rmse", ascending: bool = True) -> Dict[str, Any]:
         experiment = mlflow.get_experiment_by_name(self.experiment_name)

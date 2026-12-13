@@ -219,6 +219,8 @@ if st.session_state.models_loaded:
                     
                     if results['success']:
                         st.success("✅ Forecast generated successfully!")
+                        for warning in results.get('warnings', []):
+                            st.warning(warning)
                         
                         # Show metrics
                         st.markdown("### 📈 Forecast Summary")
@@ -287,11 +289,11 @@ if st.session_state.models_loaded:
                             fill='tonexty',
                             mode='lines',
                             line_color='rgba(0,255,0,0.2)',
-                            name='95% Confidence'
+                            name='±10% range'
                         ))
                         
                         fig.update_layout(
-                            title="Sales Forecast with Confidence Intervals",
+                            title="Sales Forecast (shaded: ±10% range)",
                             xaxis_title="Date",
                             yaxis_title="Sales ($)",
                             hovermode='x unified',
@@ -319,7 +321,7 @@ if st.session_state.models_loaded:
                             )
                         
                         with col2:
-                            st.info("Forecast includes predictions with confidence intervals")
+                            st.info("Each day is forecast from the days before it; the export includes a ±10% range")
                     
                     else:
                         st.error(f"❌ Prediction failed: {results['error']}")
@@ -337,8 +339,7 @@ else:
         If this is your first time using the system, you need to train the models:
         
         1. **Open Airflow UI**: [http://localhost:8080](http://localhost:8080)
-           - Username: `admin`
-           - Password: `admin`
+           - No login is needed in local Astro dev (if asked, use `admin` / `admin`)
         
         2. **Run the Training DAG**:
            - Find `sales_forecast_training` in the DAG list

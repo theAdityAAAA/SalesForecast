@@ -4,9 +4,10 @@
 services:
   # MLflow tracking server
   mlflow:
-    image: python:3.11-slim
+    image: python:3.12-slim
+    # MLflow version matches the clients in requirements.txt and ui/requirements.txt
     command: >
-      bash -c "pip install mlflow==2.9.2 psycopg2-binary boto3 && 
+      bash -c "pip install --no-cache-dir 'mlflow==3.1.*' psycopg2-binary boto3 &&
                export MLFLOW_S3_ENDPOINT_URL=http://minio:9000 &&
                mlflow server --host 0.0.0.0 --port 5001 
                --backend-store-uri postgresql://mlflow:mlflow@mlflow-db:5432/mlflow 
@@ -20,8 +21,10 @@ services:
       - MLFLOW_S3_ENDPOINT_URL=http://minio:9000
       - AWS_DEFAULT_REGION=us-east-1
     depends_on:
-      - mlflow-db
-      - minio
+      mlflow-db:
+        condition: service_healthy   # don't start before Postgres accepts connections
+      minio:
+        condition: service_started
     networks:
       - airflow
       - default
@@ -58,7 +61,8 @@ services:
     volumes:
       - minio-data:/data
     healthcheck:
-      test: ['CMD', 'curl', '-f', 'http://localhost:9000/minio/health/live']
+      # The minio image ships the mc client but not curl
+      test: ['CMD', 'mc', 'ready', 'local']
       interval: 30s
       timeout: 20s
       retries: 3
@@ -74,10 +78,8 @@ services:
       - minio
     entrypoint: >
       /bin/sh -c "
-      sleep 10;
-      mc alias set myminio http://minio:9000 minioadmin minioadmin;
-      mc mb myminio/mlflow-artifacts || true;
-      mc anonymous set public myminio/mlflow-artifacts;
+      until mc alias set myminio http://minio:9000 minioadmin minioadmin; do echo 'waiting for minio...'; sleep 2; done;
+      mc mb --ignore-existing myminio/mlflow-artifacts;
       exit 0;
       "
 
@@ -95,7 +97,7 @@ services:
 
   # Streamlit UI for model inference
   streamlit-ui:
-    image: python:3.11-slim
+    image: python:3.12-slim   # same Python as the Astro Runtime 3 image that trains the models
     working_dir: /app
     # entrypoint.sh installs system + Python dependencies, then starts Streamlit
     command: bash /app/entrypoint.sh
