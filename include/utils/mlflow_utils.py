@@ -127,10 +127,11 @@ class MLflowManager:
             except Exception as e:
                 logger.warning(f"Failed to sync artifacts to S3: {e}")
     
-    def get_best_model(self, metric: str = "rmse", ascending: bool = True) -> Dict[str, Any]:
+    def get_best_model(self, metric: str = "ensemble_rmse", ascending: bool = True) -> Dict[str, Any]:
         experiment = mlflow.get_experiment_by_name(self.experiment_name)
         runs = mlflow.search_runs(
             experiment_ids=[experiment.experiment_id],
+            filter_string="attributes.status = 'FINISHED'",
             order_by=[f"metrics.{metric} {'ASC' if ascending else 'DESC'}"],
             max_results=1
         )

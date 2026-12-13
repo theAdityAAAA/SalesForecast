@@ -40,7 +40,8 @@ class ModelTrainer:
         self.models = {}
         self.scalers = {}
         self.encoders = {}
-        
+        self.run_id = None  # MLflow run id of the last train_all_models() call
+
     def prepare_data(self, df: pd.DataFrame, target_col: str = 'sales',
                     date_col: str = 'date', group_cols: Optional[List[str]] = None,
                     categorical_cols: Optional[List[str]] = None) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -137,7 +138,9 @@ class ModelTrainer:
         metrics = {
             'rmse': np.sqrt(mean_squared_error(y_true, y_pred)),
             'mae': mean_absolute_error(y_true, y_pred),
-            'mape': np.mean(np.abs((y_true - y_pred) / y_true)) * 100,
+            # Skip zero-sales days so MAPE doesn't become inf
+            'mape': (np.mean(np.abs((y_true[y_true != 0] - y_pred[y_true != 0]) / y_true[y_true != 0])) * 100
+                     if np.any(y_true != 0) else float('nan')),
             'r2': r2_score(y_true, y_pred)
         }
         return metrics
@@ -320,7 +323,8 @@ class ModelTrainer:
             run_name=f"sales_forecast_training_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
             tags={"model_type": "ensemble", "use_optuna": str(use_optuna)}
         )
-        
+        self.run_id = run_id
+
         try:
             # Preprocess data
             X_train, X_val, X_test, y_train, y_val, y_test = self.preprocess_features(
@@ -427,9 +431,15 @@ class ModelTrainer:
                 
                 # Calculate weights based on R2 scores with minimum weight constraint
                 # This prevents a poorly performing model from being completely ignored
+                # Negative R2 values are clipped to 0 so the ratio stays meaningful
                 min_weight = 0.2
-                xgb_weight = max(min_weight, xgb_val_r2 / (xgb_val_r2 + lgb_val_r2))
-                lgb_weight = max(min_weight, lgb_val_r2 / (xgb_val_r2 + lgb_val_r2))
+                xgb_r2_pos, lgb_r2_pos = max(xgb_val_r2, 0.0), max(lgb_val_r2, 0.0)
+                r2_total = xgb_r2_pos + lgb_r2_pos
+                if r2_total > 0:
+                    xgb_weight = max(min_weight, xgb_r2_pos / r2_total)
+                    lgb_weight = max(min_weight, lgb_r2_pos / r2_total)
+                else:
+                    xgb_weight = lgb_weight = 0.5
                 
                 # Normalize weights
                 total_weight = xgb_weight + lgb_weight
@@ -670,7 +680,8 @@ class ModelTrainer:
             <p class="timestamp">Generated on: {timestamp}</p>
         """
         
-        html_content = html_content.format(timestamp=datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+        # str.format() would choke on the CSS braces above, so substitute the placeholder directly
+        html_content = html_content.replace('{timestamp}', datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
         
         # Add each visualization section
         sections = [
@@ -704,26 +715,24 @@ class ModelTrainer:
             f.write(html_content)
     
     def save_artifacts(self):
-        # Save scalers and encoders
-        joblib.dump(self.scalers, '/tmp/scalers.pkl')
-        joblib.dump(self.encoders, '/tmp/encoders.pkl')
-        joblib.dump(self.feature_cols, '/tmp/feature_cols.pkl')
-        
-        # Save individual models in the expected format
+        # Write to a private temp dir: logging all of /tmp would also upload the generated
+        # sales data (/tmp/sales_data) and anything else lying around in /tmp.
         import os
-        os.makedirs('/tmp/models/xgboost', exist_ok=True)
-        os.makedirs('/tmp/models/lightgbm', exist_ok=True)
-        os.makedirs('/tmp/models/ensemble', exist_ok=True)
-        
-        if 'xgboost' in self.models:
-            joblib.dump(self.models['xgboost'], '/tmp/models/xgboost/xgboost_model.pkl')
-        
-        if 'lightgbm' in self.models:
-            joblib.dump(self.models['lightgbm'], '/tmp/models/lightgbm/lightgbm_model.pkl')
-            
-        if 'ensemble' in self.models:
-            joblib.dump(self.models['ensemble'], '/tmp/models/ensemble/ensemble_model.pkl')
-        
-        self.mlflow_manager.log_artifacts('/tmp/')
-        
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as out_dir:
+            # Save scalers and encoders
+            joblib.dump(self.scalers, os.path.join(out_dir, 'scalers.pkl'))
+            joblib.dump(self.encoders, os.path.join(out_dir, 'encoders.pkl'))
+            joblib.dump(self.feature_cols, os.path.join(out_dir, 'feature_cols.pkl'))
+
+            # Save individual models in the layout the UI expects: models/<name>/<name>_model.pkl
+            for name in ('xgboost', 'lightgbm', 'ensemble'):
+                if name in self.models:
+                    model_dir = os.path.join(out_dir, 'models', name)
+                    os.makedirs(model_dir, exist_ok=True)
+                    joblib.dump(self.models[name], os.path.join(model_dir, f'{name}_model.pkl'))
+
+            self.mlflow_manager.log_artifacts(out_dir)
+
         logger.info("Artifacts saved successfully")

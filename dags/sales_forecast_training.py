@@ -17,10 +17,10 @@ default_args = {
     "owner": "data-team",
     "depends_on_past": False,
     "start_date": datetime(2025, 7, 22),
-    "email_on_failure": True,
+    # No SMTP server is configured locally, so failure emails would only add errors
+    "email_on_failure": False,
     "email_on_retry": False,
-    "email": ["admin@example.com"],
-    "retries": 1,
+    "retries": 2,
     "retry_delay": timedelta(minutes=5),
 }
 
@@ -109,8 +109,9 @@ def sales_forecast_training():
         file_paths = extract_result["file_paths"]
         print("Loading sales data from multiple files...")
         sales_dfs = []
-        max_files = 50
-        for i, sales_file in enumerate(file_paths["sales"][:max_files]):
+        # Use the full year of daily files: with only ~50 days, the 30-day lag/rolling
+        # features leave very little usable history and the test set is tiny.
+        for i, sales_file in enumerate(file_paths["sales"]):
             df = pd.read_parquet(sales_file)
             sales_dfs.append(df)
             if (i + 1) % 10 == 0:
@@ -148,7 +149,7 @@ def sales_forecast_training():
             daily_sales["has_promotion"] = daily_sales["has_promotion"].fillna(0)
         if file_paths.get("customer_traffic"):
             traffic_dfs = []
-            for traffic_file in file_paths["customer_traffic"][:10]:
+            for traffic_file in file_paths["customer_traffic"]:
                 traffic_dfs.append(pd.read_parquet(traffic_file))
             traffic_df = pd.concat(traffic_dfs, ignore_index=True)
             traffic_summary = (
@@ -162,13 +163,13 @@ def sales_forecast_training():
         print(f"Final training data shape: {daily_sales.shape}")
         print(f"Columns: {daily_sales.columns.tolist()}")
         trainer = ModelTrainer()
+        # quantity_sold and profit are deliberately left out: they are outcomes of the same
+        # day's sales (unknown when forecasting), so using them as features leaks the target.
         store_daily_sales = (
             daily_sales.groupby(["date", "store_id"])
             .agg(
                 {
                     "sales": "sum",
-                    "quantity_sold": "sum",
-                    "profit": "sum",
                     "has_promotion": "mean",
                     "customer_traffic": "first",
                     "is_holiday": "first",
@@ -207,14 +208,10 @@ def sales_forecast_training():
             serializable_results[model_name] = {
                 "metrics": model_results.get("metrics", {})
             }
-        import mlflow
-
-        current_run_id = (
-            mlflow.active_run().info.run_id if mlflow.active_run() else None
-        )
+        # The run has already ended here, so take the id recorded by the trainer
         return {
             "training_results": serializable_results,
-            "mlflow_run_id": current_run_id,
+            "mlflow_run_id": trainer.run_id,
         }
 
     @task()
@@ -229,8 +226,14 @@ def sales_forecast_training():
                     best_rmse = model_results["metrics"]["rmse"]
                     best_model_name = model_name
         print(f"Best model: {best_model_name} with RMSE: {best_rmse:.4f}")
-        best_run = mlflow_manager.get_best_model(metric="rmse", ascending=True)
-        return {"best_model": best_model_name, "best_run_id": best_run["run_id"]}
+        # Register the models from the run this DAG just trained. (Metrics are logged as
+        # xgboost_rmse / lightgbm_rmse / ensemble_rmse, there is no plain "rmse" metric.)
+        best_run_id = training_result.get("mlflow_run_id")
+        if not best_run_id:
+            best_run_id = mlflow_manager.get_best_model(
+                metric="ensemble_rmse", ascending=True
+            )["run_id"]
+        return {"best_model": best_model_name, "best_run_id": best_run_id}
 
     @task()
     def register_best_model_task(evaluation_result):
@@ -239,7 +242,10 @@ def sales_forecast_training():
         mlflow_manager = MLflowManager()
         model_versions = {}
         for model_name in ["xgboost", "lightgbm"]:
-            version = mlflow_manager.register_model(run_id, model_name, model_name)
+            # Models are logged under models/<name>/ in the run's artifacts
+            version = mlflow_manager.register_model(
+                run_id, model_name, f"models/{model_name}"
+            )
             model_versions[model_name] = version
             print(f"Registered {model_name} version: {version}")
         return model_versions

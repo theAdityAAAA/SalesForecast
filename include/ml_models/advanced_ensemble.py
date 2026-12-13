@@ -3,6 +3,7 @@ import pandas as pd
 from sklearn.linear_model import Ridge, Lasso, ElasticNet
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.model_selection import KFold
+from scipy import optimize
 from typing import Dict, List, Tuple, Any
 import logging
 

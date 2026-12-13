@@ -325,9 +325,11 @@ class RealisticSalesDataGenerator:
                     size_factor = {'large': 1.0, 'medium': 0.7, 'small': 0.5}[store_info['size']]
                     price_factor = 1.0 / (1.0 + product_info['price'] / 100)  # Higher price, lower volume
                     
-                    base_quantity = store_traffic * 0.001 * size_factor * price_factor
-                    
-                    quantity = int(
+                    # 5% of visitors x size/price factors. (The old 0.001 rate gave <1 unit per
+                    # product per day, which int() truncated to 0, so most days had no sales.)
+                    base_quantity = store_traffic * 0.05 * size_factor * price_factor
+
+                    quantity = round(
                         base_quantity * seasonality_factor * promotion_factor *
                         np.random.normal(1.0, 0.2)
                     )

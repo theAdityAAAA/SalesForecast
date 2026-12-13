@@ -54,11 +54,8 @@ with st.sidebar:
             # Get latest run or use specific run
             run_id = st.session_state.model_loader.get_latest_run()
             if not run_id:
-                # Use known good run ID as fallback
-                run_id = "f4b632f644f742ceab8397bccac14da8"
-                st.info(f"Using fallback run ID: {run_id[:8]}...")
-            
-            if run_id and st.session_state.model_loader.load_models_from_run(run_id):
+                st.error("No finished training run found in MLflow. Run the training DAG first.")
+            elif st.session_state.model_loader.load_models_from_run(run_id):
                 st.session_state.models_loaded = True
                 st.session_state.run_id = run_id
                 st.success("✅ Models loaded!")
@@ -112,6 +109,8 @@ if st.session_state.models_loaded:
             if missing_cols:
                 st.error(f"Missing required columns: {missing_cols}")
                 input_data = None
+            else:
+                st.session_state.input_data = input_data
     
     with tab2:
         st.markdown("### Enter Recent Sales Data")
@@ -134,7 +133,7 @@ if st.session_state.models_loaded:
                 sales = st.number_input(
                     "Sales ($)",
                     min_value=0,
-                    value=5000 + i*100,
+                    value=25000 + i*500,
                     key=f"manual_{i}",
                     label_visibility="collapsed"
                 )
@@ -146,6 +145,7 @@ if st.session_state.models_loaded:
         
         if st.button("Use Manual Data", key="manual_btn"):
             input_data = pd.DataFrame(manual_data)
+            st.session_state.input_data = input_data
             st.success("✅ Manual data ready for prediction")
     
     with tab3:
@@ -155,7 +155,7 @@ if st.session_state.models_loaded:
         with col1:
             sample_days = st.number_input("Historical Days", value=60, min_value=7)
         with col2:
-            avg_sales = st.number_input("Average Daily Sales", value=5000, min_value=100)
+            avg_sales = st.number_input("Average Daily Sales", value=25000, min_value=100)
         with col3:
             volatility = st.slider("Volatility (%)", 0, 50, 20)
         
@@ -176,7 +176,8 @@ if st.session_state.models_loaded:
                 'store_id': 'store_001',
                 'sales': sales
             })
-            
+            st.session_state.input_data = input_data
+
             st.success("✅ Sample data generated")
             
             # Show chart
@@ -195,6 +196,10 @@ if st.session_state.models_loaded:
             )
             st.plotly_chart(fig, use_container_width=True)
     
+    # Buttons are only True for the single rerun right after the click, so the chosen data is
+    # kept in session_state; otherwise clicking "Run Prediction" would forget it.
+    input_data = st.session_state.get('input_data')
+
     # Prediction section
     if input_data is not None:
         st.markdown("---")
@@ -242,14 +247,15 @@ if st.session_state.models_loaded:
                         # Visualization
                         st.markdown("### 📊 Forecast Visualization")
                         
+                        # predictions_df holds only future dates; history is plotted from input_data
                         predictions_df = results['predictions']
-                        historical_mask = predictions_df.index < len(input_data)
-                        
+                        historical_mask = pd.Series(False, index=predictions_df.index)
+
                         fig = go.Figure()
-                        
+
                         # Historical data
                         fig.add_trace(go.Scatter(
-                            x=predictions_df[historical_mask]['date'],
+                            x=pd.to_datetime(input_data['date']),
                             y=input_data['sales'],
                             mode='lines',
                             name='Historical',

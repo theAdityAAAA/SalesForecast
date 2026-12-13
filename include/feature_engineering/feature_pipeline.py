@@ -66,18 +66,21 @@ class FeatureEngineer:
         windows = self.feature_config['rolling_features']['windows']
         functions = self.feature_config['rolling_features']['functions']
         
+        # shift(1) so each window covers the days *before* the row. Otherwise the window
+        # includes the value being predicted (target leakage), and the features wouldn't
+        # match what is available at inference time (the UI builds them from past days only).
         if group_cols:
             for window in windows:
                 for func in functions:
                     col_name = f'{target_col}_rolling_{window}_{func}'
                     df[col_name] = df.groupby(group_cols)[target_col].transform(
-                        lambda x: x.rolling(window, min_periods=1).agg(func)
+                        lambda x: x.shift(1).rolling(window, min_periods=1).agg(func)
                     )
         else:
             for window in windows:
                 for func in functions:
                     col_name = f'{target_col}_rolling_{window}_{func}'
-                    df[col_name] = df[target_col].rolling(window, min_periods=1).agg(func)
+                    df[col_name] = df[target_col].shift(1).rolling(window, min_periods=1).agg(func)
         
         logger.info(f"Created {len(windows) * len(functions)} rolling features")
         return df

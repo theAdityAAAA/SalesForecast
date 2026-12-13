@@ -3,6 +3,7 @@ Simplified model loader for Streamlit UI
 """
 
 import os
+import sys
 import pickle
 import joblib
 import mlflow
@@ -12,6 +13,13 @@ import pandas as pd
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+# The pickled ensemble references ml_models.ensemble_model.EnsembleModel from the Airflow
+# include/ folder (mounted read-only here by docker-compose). Making it importable lets the
+# trained ensemble (with its learned weights) load instead of the 50/50 fallback.
+_INCLUDE_DIR = "/usr/local/airflow/include"
+if os.path.isdir(_INCLUDE_DIR) and _INCLUDE_DIR not in sys.path:
+    sys.path.append(_INCLUDE_DIR)
 
 
 class SimpleModelLoader:

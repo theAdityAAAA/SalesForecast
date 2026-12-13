@@ -5,7 +5,6 @@ services:
   # MLflow tracking server
   mlflow:
     image: python:3.11-slim
-    platform: linux/arm64
     command: >
       bash -c "pip install mlflow==2.9.2 psycopg2-binary boto3 && 
                export MLFLOW_S3_ENDPOINT_URL=http://minio:9000 &&
@@ -31,7 +30,6 @@ services:
   # PostgreSQL for MLflow
   mlflow-db:
     image: postgres:16-alpine
-    platform: linux/arm64
     environment:
       POSTGRES_USER: mlflow
       POSTGRES_PASSWORD: mlflow
@@ -50,7 +48,6 @@ services:
   # MinIO for S3-compatible storage
   minio:
     image: minio/minio:latest
-    platform: linux/arm64
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: minioadmin
@@ -73,7 +70,6 @@ services:
   # Create MLflow bucket in MinIO
   minio-mc:
     image: minio/mc:latest
-    platform: linux/arm64
     depends_on:
       - minio
     entrypoint: >
@@ -88,7 +84,6 @@ services:
   # Add Redis to the Airflow network for Celery if needed
   redis:
     image: redis:7-alpine
-    platform: linux/arm64
     expose:
       - 6379
     healthcheck:
@@ -101,17 +96,14 @@ services:
   # Streamlit UI for model inference
   streamlit-ui:
     image: python:3.11-slim
-    platform: linux/arm64
     working_dir: /app
-    command: >
-      bash -c "
-      apt-get update && apt-get install -y libgomp1 build-essential cmake &&
-      pip install --no-cache-dir streamlit==1.29.0 pandas==2.1.4 numpy==1.24.3 scikit-learn==1.3.2 matplotlib==3.8.2 seaborn==0.13.0 plotly==5.18.0 mlflow==2.9.2 boto3==1.34.14 lightgbm==4.2.0 catboost==1.2.2 xgboost==2.0.3 &&
-      chmod +x /app/entrypoint.sh &&
-      /app/entrypoint.sh
-      "
+    # entrypoint.sh installs system + Python dependencies, then starts Streamlit
+    command: bash /app/entrypoint.sh
     ports:
       - '8501:8501'
+    networks:
+      - airflow
+      - default
     environment:
       - MLFLOW_TRACKING_URI=http://mlflow:5001
       - MLFLOW_S3_ENDPOINT_URL=http://minio:9000
@@ -130,9 +122,6 @@ volumes:
   mlflow-db-volume:
   minio-data:
 
-networks:
-  airflow:
-    external: true
-    name: astro-sales-forecast_eaa509_airflow
-  default:
-    name: astro-sales-forecast_eaa509_default
+# No top-level "networks:" block on purpose: the "airflow" network is defined by the
+# Astro CLI's own compose file and is merged in automatically. Hard-coding its full
+# name (e.g. astro-sales-forecast_eaa509_airflow) breaks on any other machine or folder.

@@ -158,7 +158,7 @@ class SimplePredictor:
                     # No encoder, convert to numeric
                     # Extract numeric part if format is "store_XXX"
                     if future_df['store_id'].str.contains('store_').any():
-                        future_df['store_id'] = future_df['store_id'].str.extract('(\d+)').astype(int)
+                        future_df['store_id'] = future_df['store_id'].str.extract(r'(\d+)').astype(int)
                     else:
                         future_df['store_id'] = 1
             
@@ -176,7 +176,8 @@ class SimplePredictor:
                                 future_df[col] = 0
                             else:
                                 future_df[col] = 0
-                X = future_df[self.model_loader.feature_cols].values
+                # Keep a DataFrame (with the training column names/order) for the scaler & models
+                X = future_df[self.model_loader.feature_cols].astype(float)
             else:
                 # Fallback to basic features (exclude string columns)
                 feature_cols = ['year', 'month', 'day', 'dayofweek', 'quarter', 
@@ -188,15 +189,19 @@ class SimplePredictor:
                 available_features = [col for col in feature_cols if col in future_df.columns]
                 X = future_df[available_features].values
             
-            # Scale features if scaler is available
-            if self.model_loader.scalers and 'features' in self.model_loader.scalers:
+            # Scale features with the scaler fitted during training. Training stores it as
+            # scalers['standard']; without this step the models see unscaled inputs.
+            scalers = self.model_loader.scalers or {}
+            scaler = scalers.get('standard') or scalers.get('features')
+            if scaler is not None:
                 try:
-                    X = self.model_loader.scalers['features'].transform(X)
-                except:
-                    logger.warning("Could not apply feature scaling")
+                    X = pd.DataFrame(scaler.transform(X), columns=X.columns, index=X.index) \
+                        if isinstance(X, pd.DataFrame) else scaler.transform(X)
+                except Exception as e:
+                    logger.warning(f"Could not apply feature scaling: {e}")
             
             # Make predictions
-            predictions = self.model_loader.predict(X, model_type=model_type)
+            predictions = np.asarray(self.model_loader.predict(X, model_type=model_type), dtype=float)
             
             # Scale predictions back if scaler is available
             if self.model_loader.scalers and 'target' in self.model_loader.scalers:

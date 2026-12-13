@@ -100,7 +100,7 @@ if st.session_state.models_loaded:
             sample_data = pd.DataFrame({
                 'date': dates,
                 'store_id': store_id if store_id != "All Stores" else "store_001",
-                'sales': np.random.normal(5000, 1000, len(dates)).clip(0)
+                'sales': np.random.normal(25000, 5000, len(dates)).clip(0)
             })
             input_data = sample_data
             st.session_state.input_data = input_data
@@ -136,7 +136,7 @@ if st.session_state.models_loaded:
                 sales = st.number_input(
                     f"{date.strftime('%m/%d')}",
                     min_value=0,
-                    value=5000,
+                    value=25000,
                     key=f"manual_{i}"
                 )
                 manual_data.append({
@@ -195,15 +195,15 @@ if st.session_state.models_loaded:
                     
                     predictions_df = results['predictions']
                     
-                    # Separate historical and future data
-                    historical_mask = predictions_df.index < len(input_data)
-                    
+                    # predictions_df holds only future dates; history is plotted from input_data
+                    historical_mask = pd.Series(False, index=predictions_df.index)
+
                     fig = go.Figure()
-                    
+
                     # Historical data
                     if 'sales' in input_data.columns:
                         fig.add_trace(go.Scatter(
-                            x=predictions_df[historical_mask]['date'],
+                            x=pd.to_datetime(input_data['date']),
                             y=input_data['sales'],
                             mode='lines+markers',
                             name='Historical Sales',
