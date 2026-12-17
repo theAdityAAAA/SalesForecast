@@ -1,359 +1,218 @@
-"""
-Simplified Sales Forecasting Inference UI
-"""
+"""Sales forecast app: give past sales, get the expected sales of the coming days"""
 
-import streamlit as st
-import pandas as pd
-import numpy as np
-import plotly.graph_objects as go
-from datetime import datetime, timedelta
+import html
+import logging
 import os
 import sys
 
-# Add paths
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from utils.simple_model_loader import SimpleModelLoader
-from utils.simple_predictor import SimplePredictor
-import logging
+from utils.simple_model_loader import SimpleModelLoader  # also makes include/ importable
+from utils.uploads import read_sales_csv
+from forecasting.predictor import SimplePredictor
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
 
-# Page config
-st.set_page_config(
-    page_title="Sales Forecast Inference",
-    page_icon="🔮",
-    layout="wide"
-)
+MODEL_NAMES = {
+    "ensemble": "Both models (recommended)",
+    "xgboost": "XGBoost only",
+    "lightgbm": "LightGBM only",
+}
+HISTORY_COLOR, FORECAST_COLOR = "#257de0", "#f47230"
 
-# Initialize session state
-if 'model_loader' not in st.session_state:
-    st.session_state.model_loader = SimpleModelLoader()
-    st.session_state.predictor = SimplePredictor(st.session_state.model_loader)
-    st.session_state.models_loaded = False
-    st.session_state.run_id = None
+st.set_page_config(page_title="Sales forecast", layout="wide")
 
-# Header
-st.title("🔮 Sales Forecast Inference")
-st.markdown("Generate sales predictions using trained ML models")
+# Fixed text only: nothing a visitor types or uploads goes in here
+st.markdown("""<style>
+#stDecoration, [data-testid="stDecoration"], .stAppHeader::before {display: none !important;}
+.st-key-model_panel {background: #f7f7f7; box-shadow: 0 0 0 16px #f7f7f7; margin-top: 16px;}
+.block-container {max-width: 1080px; padding-top: 2.5rem;}
+h1 {font-size: 1.7rem !important; font-weight: 600 !important; padding-bottom: 0 !important;}
+h2 {font-size: 1.1rem !important; font-weight: 600 !important; padding-top: 1.2rem !important;}
+h3 {font-size: 0.8rem !important; font-weight: 600 !important; color: #666 !important;
+    text-transform: uppercase; letter-spacing: 0.04em;}
+table.facts {border-collapse: collapse; width: 100%; font-size: 0.95rem; margin-bottom: 0.5rem;}
+table.facts td {border: none; padding: 5px 0; vertical-align: top; color: #222;}
+table.facts td:first-child {color: #6b6b6b; width: 45%; padding-right: 12px;}
+</style>""", unsafe_allow_html=True)
 
-# Sidebar for model loading
-with st.sidebar:
-    st.header("📦 Model Configuration")
-    
-    if not st.session_state.models_loaded:
-        st.warning("⚠️ No models loaded")
-    else:
-        st.success("✅ Models loaded")
-        st.info(f"Models: {', '.join(st.session_state.model_loader.models.keys())}")
-        if st.session_state.run_id:
-            st.caption(f"Run ID: {st.session_state.run_id[:8]}...")
-    
-    if st.button("🔄 Load/Reload Models", type="primary", use_container_width=True):
-        with st.spinner("Loading models..."):
-            # Get latest run or use specific run
-            run_id = st.session_state.model_loader.get_latest_run()
-            if not run_id:
-                st.error("No finished training run found in MLflow. Run the training DAG first.")
-            elif st.session_state.model_loader.load_models_from_run(run_id):
-                st.session_state.models_loaded = True
-                st.session_state.run_id = run_id
-                st.success("✅ Models loaded!")
-                st.rerun()
-            else:
-                st.error("❌ Failed to load models")
-    
-    st.markdown("---")
-    
-    # Model selection
-    model_type = st.selectbox(
-        "Model Type",
-        ["ensemble", "xgboost", "lightgbm"],
-        help="Ensemble combines multiple models"
+
+def facts(rows):
+    """A plain two-column list of labels and values"""
+    cells = "".join(f"<tr><td>{html.escape(str(k))}</td><td>{html.escape(str(v))}</td></tr>" for k, v in rows)
+    st.markdown(f'<table class="facts">{cells}</table>', unsafe_allow_html=True)
+
+
+def day(date, year=False):
+    return f"{date.day} {date:%b %Y}" if year else f"{date:%a} {date.day} {date:%b}"
+
+
+@st.cache_resource(show_spinner="Getting the latest trained model...")
+def get_model():
+    """Loaded once and shared by all visitors. Raises on failure, so a failure isn't remembered."""
+    loader = SimpleModelLoader()
+    run_id = loader.get_latest_run()
+    if not run_id or not loader.load_models_from_run(run_id):
+        raise ConnectionError(loader.last_error)
+    return loader
+
+
+@st.cache_data
+def example_sales():
+    """90 made-up days for one shop, busier at the weekend; the same every time"""
+    rng = np.random.default_rng(7)
+    dates = pd.date_range(end=pd.Timestamp.today().normalize() - pd.Timedelta(days=1), periods=90)
+    weekday = np.array([0.9, 0.85, 0.85, 0.9, 1.1, 1.3, 1.2])[dates.dayofweek]
+    return pd.DataFrame({"date": dates, "sales": (25000 * weekday * rng.normal(1, 0.08, 90)).round()})
+
+
+def forecast_chart(history, forecast):
+    last = history.tail(1).rename(columns={"sales": "predicted_sales"})
+    line = pd.concat([last[["date", "predicted_sales"]], forecast[["date", "predicted_sales"]]])
+    fig = go.Figure()
+    fig.add_scatter(x=forecast["date"], y=forecast["upper_bound"], mode="lines", line_width=0,
+                    showlegend=False, hoverinfo="skip")
+    fig.add_scatter(x=forecast["date"], y=forecast["lower_bound"], mode="lines", line_width=0, fill="tonexty",
+                    fillcolor="rgba(244,114,48,0.14)", name="Likely range", hoverinfo="skip")
+    fig.add_scatter(x=history["date"], y=history["sales"], mode="lines", name="Past sales",
+                    line=dict(color=HISTORY_COLOR, width=2), hovertemplate="%{y:,.0f}")
+    fig.add_scatter(x=line["date"], y=line["predicted_sales"], mode="lines", name="Forecast",
+                    line=dict(color=FORECAST_COLOR, width=2), hovertemplate="%{y:,.0f}")
+    fig.update_layout(
+        height=360, margin=dict(l=0, r=0, t=10, b=0), hovermode="x unified",
+        plot_bgcolor="white", paper_bgcolor="white", font=dict(color="#666666", size=13),
+        legend=dict(orientation="h", y=1.12, x=0, traceorder="normal"),
+        xaxis=dict(showgrid=False, linecolor="#cccccc", tickformat="%-d %b", hoverformat="%a %-d %b %Y"),
+        yaxis=dict(gridcolor="#ececec", tickformat=",.0f", rangemode="tozero", zeroline=False),
     )
-    
-    # Forecast settings
-    forecast_days = st.slider(
-        "Forecast Days",
-        min_value=1,
-        max_value=90,
-        value=30
-    )
+    return fig
 
-# Main content
-if st.session_state.models_loaded:
-    # Input tabs
-    tab1, tab2, tab3 = st.tabs(["📤 Upload Data", "✏️ Manual Entry", "🎲 Sample Data"])
-    
-    input_data = None
-    
-    with tab1:
-        st.markdown("### Upload Historical Sales Data")
-        uploaded_file = st.file_uploader(
-            "Choose a CSV file",
-            type=['csv'],
-            help="File should contain: date, sales, and optionally store_id"
-        )
-        
-        if uploaded_file is not None:
-            input_data = pd.read_csv(uploaded_file)
-            st.success(f"✅ Loaded {len(input_data)} records")
-            
-            # Show preview
-            with st.expander("Data Preview"):
-                st.dataframe(input_data.head())
-                
-            # Basic validation
-            required_cols = ['date', 'sales']
-            missing_cols = [col for col in required_cols if col not in input_data.columns]
-            if missing_cols:
-                st.error(f"Missing required columns: {missing_cols}")
-                input_data = None
-            else:
-                st.session_state.input_data = input_data
-    
-    with tab2:
-        st.markdown("### Enter Recent Sales Data")
-        
-        col1, col2 = st.columns(2)
-        with col1:
-            store_id = st.text_input("Store ID", value="store_001")
-        with col2:
-            st.info("Enter sales for the last 7 days")
-        
-        # Create input grid
-        st.markdown("#### Daily Sales Input")
-        cols = st.columns(7)
-        manual_data = []
-        
-        for i in range(7):
-            date = datetime.now() - timedelta(days=6-i)
-            with cols[i]:
-                st.caption(date.strftime('%a %m/%d'))
-                sales = st.number_input(
-                    "Sales ($)",
-                    min_value=0,
-                    value=25000 + i*500,
-                    key=f"manual_{i}",
-                    label_visibility="collapsed"
-                )
-                manual_data.append({
-                    'date': date,
-                    'store_id': store_id,
-                    'sales': sales
-                })
-        
-        if st.button("Use Manual Data", key="manual_btn"):
-            input_data = pd.DataFrame(manual_data)
-            st.session_state.input_data = input_data
-            st.success("✅ Manual data ready for prediction")
-    
-    with tab3:
-        st.markdown("### Generate Sample Data")
-        
-        col1, col2, col3 = st.columns(3)
-        with col1:
-            sample_days = st.number_input("Historical Days", value=60, min_value=7)
-        with col2:
-            avg_sales = st.number_input("Average Daily Sales", value=25000, min_value=100)
-        with col3:
-            volatility = st.slider("Volatility (%)", 0, 50, 20)
-        
-        if st.button("Generate Sample Data", key="sample_btn"):
-            # Generate realistic sample data
-            dates = pd.date_range(end=datetime.now(), periods=sample_days, freq='D')
-            
-            # Add trend and seasonality
-            trend = np.linspace(0, avg_sales * 0.1, sample_days)
-            seasonal = avg_sales * 0.2 * np.sin(2 * np.pi * np.arange(sample_days) / 7)
-            noise = np.random.normal(0, avg_sales * volatility / 100, sample_days)
-            
-            sales = avg_sales + trend + seasonal + noise
-            sales = np.maximum(sales, 0)  # Ensure non-negative
-            
-            input_data = pd.DataFrame({
-                'date': dates,
-                'store_id': 'store_001',
-                'sales': sales
-            })
-            st.session_state.input_data = input_data
 
-            st.success("✅ Sample data generated")
-            
-            # Show chart
-            fig = go.Figure()
-            fig.add_trace(go.Scatter(
-                x=input_data['date'],
-                y=input_data['sales'],
-                mode='lines',
-                name='Sample Sales Data'
-            ))
-            fig.update_layout(
-                title="Generated Sample Data",
-                xaxis_title="Date",
-                yaxis_title="Sales ($)",
-                height=300
-            )
-            st.plotly_chart(fig, use_container_width=True)
-    
-    # Buttons are only True for the single rerun right after the click, so the chosen data is
-    # kept in session_state; otherwise clicking "Run Prediction" would forget it.
-    input_data = st.session_state.get('input_data')
+def past_sales():
+    """The sales data the visitor chose, or None while there is nothing usable yet"""
+    source = st.radio("Where are your past sales?", ["Upload a CSV file", "Type them in", "Use example data"],
+                      horizontal=True)
+    if source == "Upload a CSV file":
+        st.caption("The file needs two columns: date and sales. A store_id column is optional. "
+                   "Two months of daily sales or more works best.")
+        upload = st.file_uploader("CSV file", type=["csv"], label_visibility="collapsed")
+        if upload is None:
+            return None
+        data, error = read_sales_csv(upload.getvalue())
+        if error:
+            st.error(error)
+        return data
+    if source == "Type them in":
+        st.caption("Fill in the sales of each day. You can add rows at the bottom. At least 7 days are needed.")
+        yesterday = pd.Timestamp.today().normalize() - pd.Timedelta(days=1)
+        empty = pd.DataFrame({"date": pd.date_range(end=yesterday, periods=14), "sales": np.full(14, np.nan)})
+        typed = st.data_editor(
+            empty, num_rows="dynamic", hide_index=True, key="typed_sales",
+            column_config={
+                "date": st.column_config.DateColumn("Date", format="D MMM YYYY"),
+                "sales": st.column_config.NumberColumn("Sales", min_value=0),
+            },
+        ).dropna()
+        return typed if len(typed) >= 7 else None
+    data = example_sales()
+    st.caption("Made-up sales of one shop for the last 90 days, to see how the page works.")
+    with st.expander("Show the example data"):
+        st.dataframe(data, hide_index=True, height=220,
+                     column_config={"date": st.column_config.DateColumn("Date", format="D MMM YYYY"),
+                                    "sales": st.column_config.NumberColumn("Sales", format="%d")})
+    return data
 
-    # Prediction section
-    if input_data is not None:
-        st.markdown("---")
-        st.header("📊 Generate Forecast")
-        
-        # Center the button with empty columns on sides
-        col1, col2, col3 = st.columns([1, 2, 1])
-        with col2:
-            if st.button("🚀 Run Prediction", type="primary", use_container_width=True, key="run_prediction"):
-                with st.spinner("Generating forecast..."):
-                    # Run prediction
-                    results = st.session_state.predictor.predict(
-                        input_data,
-                        model_type=model_type,
-                        forecast_days=forecast_days
-                    )
-                    
-                    if results['success']:
-                        st.success("✅ Forecast generated successfully!")
-                        for warning in results.get('warnings', []):
-                            st.warning(warning)
-                        
-                        # Show metrics
-                        st.markdown("### 📈 Forecast Summary")
-                        col1, col2, col3, col4 = st.columns(4)
-                        with col1:
-                            st.metric(
-                                "Total Forecast",
-                                f"${results['summary']['total_predicted_sales']:,.0f}"
-                            )
-                        with col2:
-                            st.metric(
-                                "Daily Average",
-                                f"${results['summary']['average_daily_sales']:,.0f}"
-                            )
-                        with col3:
-                            st.metric(
-                                "Forecast Period",
-                                f"{forecast_days} days"
-                            )
-                        with col4:
-                            st.metric(
-                                "Model Used",
-                                model_type.upper()
-                            )
-                        
-                        # Visualization
-                        st.markdown("### 📊 Forecast Visualization")
-                        
-                        # predictions_df holds only future dates; history is plotted from input_data
-                        predictions_df = results['predictions']
-                        historical_mask = pd.Series(False, index=predictions_df.index)
 
-                        fig = go.Figure()
+def show_result(result):
+    forecast, history, summary = result["predictions"], result["history"], result["summary"]
+    best, worst = (forecast.loc[getattr(forecast["predicted_sales"], f)()] for f in ("idxmax", "idxmin"))
+    recent = history["sales"].tail(28).mean()
+    change = (summary["average_daily_sales"] / recent - 1) * 100
 
-                        # Historical data
-                        fig.add_trace(go.Scatter(
-                            x=pd.to_datetime(input_data['date']),
-                            y=input_data['sales'],
-                            mode='lines',
-                            name='Historical',
-                            line=dict(color='blue', width=2)
-                        ))
-                        
-                        # Forecast
-                        fig.add_trace(go.Scatter(
-                            x=predictions_df[~historical_mask]['date'],
-                            y=predictions_df[~historical_mask]['predicted_sales'],
-                            mode='lines',
-                            name='Forecast',
-                            line=dict(color='green', width=3)
-                        ))
-                        
-                        # Confidence interval
-                        fig.add_trace(go.Scatter(
-                            x=predictions_df[~historical_mask]['date'],
-                            y=predictions_df[~historical_mask]['upper_bound'],
-                            fill=None,
-                            mode='lines',
-                            line_color='rgba(0,255,0,0)',
-                            showlegend=False
-                        ))
-                        
-                        fig.add_trace(go.Scatter(
-                            x=predictions_df[~historical_mask]['date'],
-                            y=predictions_df[~historical_mask]['lower_bound'],
-                            fill='tonexty',
-                            mode='lines',
-                            line_color='rgba(0,255,0,0.2)',
-                            name='±10% range'
-                        ))
-                        
-                        fig.update_layout(
-                            title="Sales Forecast (shaded: ±10% range)",
-                            xaxis_title="Date",
-                            yaxis_title="Sales ($)",
-                            hovermode='x unified',
-                            height=500,
-                            showlegend=True
-                        )
-                        
-                        st.plotly_chart(fig, use_container_width=True)
-                        
-                        # Download section
-                        st.markdown("### 💾 Export Results")
-                        
-                        col1, col2 = st.columns(2)
-                        with col1:
-                            # Prepare download data
-                            export_df = predictions_df[~historical_mask].copy()
-                            export_df = export_df.round(2)
-                            
-                            csv = export_df.to_csv(index=False)
-                            st.download_button(
-                                label="📥 Download Forecast (CSV)",
-                                data=csv,
-                                file_name=f"sales_forecast_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
-                                mime="text/csv"
-                            )
-                        
-                        with col2:
-                            st.info("Each day is forecast from the days before it; the export includes a ±10% range")
-                    
-                    else:
-                        st.error(f"❌ Prediction failed: {results['error']}")
+    st.header("Forecast")
+    for warning in result["warnings"]:
+        st.caption(f"Note: {warning}")
+    rows = [("Store", result["store_id"])] if result["store_id"] else []
+    facts(rows + [
+        ("Period", f"{day(forecast['date'].iloc[0], True)} to {day(forecast['date'].iloc[-1], True)} "
+                   f"({summary['forecast_days']} days)"),
+        ("Expected sales in total", f"{summary['total_predicted_sales']:,.0f}"),
+        ("Average per day", f"{summary['average_daily_sales']:,.0f} ({change:+.0f}% against the last 4 weeks)"),
+        ("Best day", f"{day(best['date'])}, {best['predicted_sales']:,.0f}"),
+        ("Slowest day", f"{day(worst['date'])}, {worst['predicted_sales']:,.0f}"),
+    ])
+    st.plotly_chart(forecast_chart(history.tail(max(60, summary["forecast_days"])), forecast),
+                    use_container_width=True, config={"displayModeBar": False})
 
-else:
-    # No models loaded
-    st.warning("⚠️ Please load models using the sidebar before making predictions.")
-    st.info("👈 Click 'Load/Reload Models' in the sidebar to begin")
-    
-    # Add helpful information
-    with st.expander("ℹ️ No models found? Here's what to do:", expanded=True):
-        st.markdown("""
-        ### First Time Setup
-        
-        If this is your first time using the system, you need to train the models:
-        
-        1. **Open Airflow UI**: [http://localhost:8080](http://localhost:8080)
-           - No login is needed in local Astro dev (if asked, use `admin` / `admin`)
-        
-        2. **Run the Training DAG**:
-           - Find `sales_forecast_training` in the DAG list
-           - Click the play button (▶️) to trigger it
-           - Wait for training to complete (5-10 minutes)
-        
-        3. **Come back here**:
-           - Click "Load/Reload Models" again
-           - Models should load successfully
-        
-        ### Quick Check
-        
-        - **MLflow UI**: [http://localhost:5001](http://localhost:5001) - Check if models exist
-        - **MinIO UI**: [http://localhost:9001](http://localhost:9001) - Check artifact storage
-          - Username: `minioadmin`
-          - Password: `minioadmin`
-        """)
+    st.header("Day by day")
+    table = pd.DataFrame({
+        "Date": forecast["date"].dt.date,
+        "Day": forecast["date"].dt.day_name(),
+        "Expected sales": forecast["predicted_sales"].round().astype(int),
+        "Likely lowest": forecast["lower_bound"].round().astype(int),
+        "Likely highest": forecast["upper_bound"].round().astype(int),
+    })
+    st.dataframe(table, hide_index=True, use_container_width=True, height=320,
+                 column_config={"Date": st.column_config.DateColumn(format="D MMM YYYY")})
+    st.download_button("Download as CSV", table.to_csv(index=False), file_name="sales_forecast.csv", mime="text/csv")
+
+
+st.title("Sales forecast")
+st.caption("Give the past daily sales of a shop and see what to expect in the coming days.")
+
+try:
+    model = get_model()
+except Exception as e:
+    st.error(str(e) if isinstance(e, ConnectionError) else "The trained model could not be loaded.")
+    st.write("Start the training in [Airflow](http://localhost:8080) "
+             "(sales_forecast_training, then Trigger), wait until it has finished, and try again.")
+    st.button("Try again")
+    st.stop()
+
+main, side = st.columns([2.2, 1], gap="large")
+
+with side.container(key="model_panel"):
+    st.subheader("Model")
+    details = [("Trained on", day(model.trained_at, True))]
+    if "backtest_30d_mape" in model.metrics:
+        details.append(("Usual error", f"about {model.metrics['backtest_30d_mape']:.0f}% per day"))
+    facts(details)
+    st.caption("The usual error was measured by making 30-day forecasts for past dates and comparing "
+               "them with the real sales.")
+    if st.button("Check for a newer model"):
+        get_model.clear()
+        st.rerun()
+
+with main:
+    st.header("Past sales")
+    data = past_sales()
+
+    store = None
+    if data is not None and "store_id" in data.columns:
+        stores = sorted(data["store_id"].dropna().astype(str).str.strip().unique())
+        if len(stores) > 1:
+            store = st.selectbox("Store", stores)
+
+    st.header("What to forecast")
+    left, right = st.columns(2)
+    days = left.number_input("Number of days (1 to 90)", min_value=1, max_value=90, value=30)
+    kind = right.selectbox("Model", list(MODEL_NAMES), format_func=MODEL_NAMES.get)
+
+    # A shown forecast must belong to the choices above, so it disappears when they change
+    choices = None if data is None else (pd.util.hash_pandas_object(data.astype(str)).sum(), store, days, kind,
+                                         model.trained_at)
+    if st.button("Create forecast", type="primary", disabled=data is None):
+        with st.spinner("Calculating..."):
+            st.session_state.result = SimplePredictor(model).predict(data, kind, int(days), store)
+            st.session_state.result_for = choices
+    if data is None:
+        st.caption("Add your past sales above first.")
+    elif st.session_state.get("result_for") == choices:
+        if st.session_state.result["success"]:
+            show_result(st.session_state.result)
+        else:
+            st.error(st.session_state.result["error"])

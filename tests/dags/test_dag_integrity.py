@@ -48,12 +48,16 @@ class TestDagIntegrity:
         assert "evaluate_models_task" in downstream("train_models_task")
         assert "register_best_model_task" in downstream("evaluate_models_task")
         assert "transition_to_production_task" in downstream("register_best_model_task")
-        assert "cleanup" in downstream("generate_performance_report_task")
+        assert "cleanup" in downstream("train_models_task")
+        # cleanup always runs, so nothing that can fail may be hidden behind it
+        assert dag.get_task("cleanup").trigger_rule == "all_done"
+        assert not downstream("transition_to_production_task")
+        assert not downstream("generate_performance_report_task")
 
     def test_dag_schedule(self, dagbag):
         """Training runs weekly (Airflow 3 removed schedule_interval; use the timetable)"""
         dag = dagbag.get_dag(DAG_ID)
-        assert dag.timetable.summary == "@weekly"
+        assert dag.timetable.summary in ("@weekly", "0 0 * * 0")  # the same schedule, written two ways
 
     def test_dag_tags(self, dagbag):
         """DAGs are tagged with 'ml'"""

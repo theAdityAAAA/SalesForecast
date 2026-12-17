@@ -3,9 +3,10 @@
 # libraries must be the same versions on both sides. Change them together.
 numpy==2.2.*
 scikit-learn==1.6.*
-xgboost==2.1.*
+xgboost-cpu==2.1.*   # same library as xgboost, without 300+ MB of GPU files
 lightgbm==4.6.*
 joblib==1.4.*
+dill==0.3.1.1
 mlflow==3.1.*
 # -------------------------------------------------------------------------------------
 

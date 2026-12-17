@@ -176,7 +176,7 @@ class FeatureEngineer:
         from sklearn.preprocessing import LabelEncoder
         
         # Prepare data for feature selection
-        X = df.drop(columns=[target_col])
+        X = df.drop(columns=[target_col]).select_dtypes(exclude=['datetime'])  # models can't use raw dates
         y = df[target_col]
         
         # Encode categorical variables

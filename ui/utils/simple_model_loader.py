@@ -4,22 +4,27 @@ Simplified model loader for Streamlit UI
 
 import os
 import sys
-import pickle
 import joblib
 import mlflow
 import logging
+from datetime import datetime
 from typing import Dict, Any, Optional
-import pandas as pd
 import numpy as np
 
 logger = logging.getLogger(__name__)
 
-# The pickled ensemble references ml_models.ensemble_model.EnsembleModel from the Airflow
-# include/ folder (mounted read-only here by docker-compose). Making it importable lets the
-# trained ensemble (with its learned weights) load instead of the 50/50 fallback.
-_INCLUDE_DIR = "/usr/local/airflow/include"
-if os.path.isdir(_INCLUDE_DIR) and _INCLUDE_DIR not in sys.path:
-    sys.path.append(_INCLUDE_DIR)
+# The project's include/ folder holds the shared predictor and the EnsembleModel class that the
+# pickled ensemble needs. docker-compose mounts it at the first path; the second is the repo.
+for _include in ("/usr/local/airflow/include",
+                 os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "include")):
+    if os.path.isdir(_include):
+        if _include not in sys.path:
+            sys.path.append(_include)
+        break
+
+
+# Fail within seconds, not minutes, when the MLflow server is down
+os.environ.setdefault("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "2")
 
 
 class SimpleModelLoader:
@@ -33,137 +38,71 @@ class SimpleModelLoader:
         self.scalers = None
         self.encoders = None
         self.feature_cols = None
+        self.metrics = {}  # scores logged by the training run
+        self.trained_at = None
         self.loaded = False
+        self.last_error = None  # why the last load failed, shown in the app
         
     def load_models_from_run(self, run_id: str) -> bool:
-        """Load models from a specific MLflow run"""
+        """Load everything a forecast needs from an MLflow run.
+
+        Nothing is replaced until all files have loaded, so a failed reload keeps the models
+        that were already working.
+        """
+        self.last_error = None
         try:
             logger.info(f"Loading models from run: {run_id}")
-            
-            # Download artifacts
-            client = mlflow.tracking.MlflowClient()
             local_dir = f"/tmp/mlflow_models/{run_id}"
             os.makedirs(local_dir, exist_ok=True)
+            path = mlflow.artifacts.download_artifacts(run_id=run_id, dst_path=local_dir)
             
-            # Download all artifacts
-            artifacts_path = client.download_artifacts(run_id, "", dst_path=local_dir)
-            logger.info(f"Downloaded artifacts to: {artifacts_path}")
+            def load(*parts):
+                file_path = os.path.join(path, *parts)
+                if not os.path.exists(file_path):
+                    raise FileNotFoundError(f"run {run_id[:8]} has no {'/'.join(parts)}")
+                return joblib.load(file_path)
             
-            # Load scalers
-            scalers_path = os.path.join(artifacts_path, "scalers.pkl")
-            if os.path.exists(scalers_path):
-                try:
-                    self.scalers = joblib.load(scalers_path)
-                    logger.info("Loaded scalers")
-                except Exception as e:
-                    logger.warning(f"Could not load scalers with joblib, trying pickle: {e}")
-                    with open(scalers_path, 'rb') as f:
-                        self.scalers = pickle.load(f)
-                    logger.info("Loaded scalers with pickle")
+            run = mlflow.get_run(run_id)
+            scalers = load("scalers.pkl")
+            encoders = load("encoders.pkl")
+            feature_cols = load("feature_cols.pkl")
+            models = {name: load("models", name, f"{name}_model.pkl") for name in ("xgboost", "lightgbm")}
+            try:
+                models["ensemble"] = load("models", "ensemble", "ensemble_model.pkl")
+            except Exception as e:
+                logger.warning(f"Could not load the trained ensemble, using equal weights: {e}")
+                from .ensemble_model_standalone import EnsembleModel
+                models["ensemble"] = EnsembleModel(dict(models), {"xgboost": 0.5, "lightgbm": 0.5})
             
-            # Load encoders
-            encoders_path = os.path.join(artifacts_path, "encoders.pkl")
-            if os.path.exists(encoders_path):
-                try:
-                    self.encoders = joblib.load(encoders_path)
-                    logger.info("Loaded encoders")
-                except Exception as e:
-                    logger.warning(f"Could not load encoders with joblib, trying pickle: {e}")
-                    with open(encoders_path, 'rb') as f:
-                        self.encoders = pickle.load(f)
-                    logger.info("Loaded encoders with pickle")
-            
-            # Load feature columns
-            feature_cols_path = os.path.join(artifacts_path, "feature_cols.pkl")
-            if os.path.exists(feature_cols_path):
-                try:
-                    self.feature_cols = joblib.load(feature_cols_path)
-                    logger.info(f"Loaded {len(self.feature_cols)} feature columns")
-                except Exception as e:
-                    logger.warning(f"Could not load feature_cols with joblib, trying pickle: {e}")
-                    with open(feature_cols_path, 'rb') as f:
-                        self.feature_cols = pickle.load(f)
-                    logger.info(f"Loaded {len(self.feature_cols)} feature columns with pickle")
-            
-            # Load models
-            models_dir = os.path.join(artifacts_path, "models")
-            if os.path.exists(models_dir):
-                # Load XGBoost
-                xgb_path = os.path.join(models_dir, "xgboost", "xgboost_model.pkl")
-                if os.path.exists(xgb_path):
-                    try:
-                        self.models['xgboost'] = joblib.load(xgb_path)
-                        logger.info("Loaded XGBoost model")
-                    except Exception as e:
-                        logger.warning(f"Could not load XGBoost with joblib, trying pickle: {e}")
-                        with open(xgb_path, 'rb') as f:
-                            self.models['xgboost'] = pickle.load(f)
-                        logger.info("Loaded XGBoost model with pickle")
-                
-                # Load LightGBM
-                lgb_path = os.path.join(models_dir, "lightgbm", "lightgbm_model.pkl")
-                if os.path.exists(lgb_path):
-                    try:
-                        self.models['lightgbm'] = joblib.load(lgb_path)
-                        logger.info("Loaded LightGBM model")
-                    except Exception as e:
-                        logger.warning(f"Could not load LightGBM with joblib, trying pickle: {e}")
-                        with open(lgb_path, 'rb') as f:
-                            self.models['lightgbm'] = pickle.load(f)
-                        logger.info("Loaded LightGBM model with pickle")
-                
-                # Load Ensemble
-                ensemble_path = os.path.join(models_dir, "ensemble", "ensemble_model.pkl")
-                if os.path.exists(ensemble_path):
-                    try:
-                        # First try regular loading
-                        self.models['ensemble'] = joblib.load(ensemble_path)
-                        logger.info("Loaded Ensemble model")
-                    except Exception as e:
-                        logger.warning(f"Could not load Ensemble model with joblib: {e}")
-                        # Try to recreate ensemble from loaded models
-                        if 'xgboost' in self.models and 'lightgbm' in self.models:
-                            from .ensemble_model_standalone import EnsembleModel
-                            ensemble_models = {
-                                'xgboost': self.models['xgboost'],
-                                'lightgbm': self.models['lightgbm']
-                            }
-                            ensemble_weights = {'xgboost': 0.5, 'lightgbm': 0.5}
-                            self.models['ensemble'] = EnsembleModel(ensemble_models, ensemble_weights)
-                            logger.info("Created Ensemble model from loaded models")
-                        else:
-                            logger.warning("Not enough models to create ensemble")
-            
-            self.loaded = len(self.models) > 0
-            return self.loaded
+            self.scalers, self.encoders, self.feature_cols, self.models = scalers, encoders, feature_cols, models
+            self.metrics = dict(run.data.metrics)
+            self.trained_at = datetime.fromtimestamp(run.info.start_time / 1000)
+            self.loaded = True
+            return True
             
         except Exception as e:
-            logger.error(f"Error loading models: {e}")
-            import traceback
-            logger.error(traceback.format_exc())
+            self.last_error = "The trained model could not be loaded. The app log has the details."
+            logger.exception("Error loading models")
             return False
     
     def get_latest_run(self) -> Optional[str]:
-        """Get the latest successful run ID"""
+        """Get the latest successful run ID, or None (see last_error for the reason)"""
+        self.last_error = None
         try:
             exp = mlflow.get_experiment_by_name("sales_forecasting")
-            if not exp:
-                return None
-            
             runs = mlflow.search_runs(
                 experiment_ids=[exp.experiment_id],
                 filter_string="status = 'FINISHED'",
                 order_by=["start_time DESC"],
                 max_results=1
-            )
-            
+            ) if exp else []
             if len(runs) > 0:
                 return runs.iloc[0]['run_id']
-            return None
-            
+            self.last_error = "There is no trained model yet."
         except Exception as e:
-            logger.error(f"Error getting latest run: {e}")
-            return None
+            logger.exception("Error getting latest run")
+            self.last_error = "The model storage (MLflow) is not answering. It may still be starting."
+        return None
     
     def predict_ensemble(self, X: np.ndarray) -> np.ndarray:
         """Make ensemble predictions by averaging available models"""

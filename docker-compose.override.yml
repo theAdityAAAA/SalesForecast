@@ -6,20 +6,26 @@ services:
   mlflow:
     image: python:3.12-slim
     # MLflow version matches the clients in requirements.txt and ui/requirements.txt
-    command: >
-      bash -c "pip install --no-cache-dir 'mlflow==3.1.*' psycopg2-binary boto3 &&
-               export MLFLOW_S3_ENDPOINT_URL=http://minio:9000 &&
-               mlflow server --host 0.0.0.0 --port 5001 
-               --backend-store-uri postgresql://mlflow:mlflow@mlflow-db:5432/mlflow 
-               --default-artifact-root s3://mlflow-artifacts/ 
-               --serve-artifacts"
+    # Keep every line of the script at the same indentation: YAML only joins lines into one
+    # command then. Otherwise the server starts without its database and S3 options.
+    command:
+      - bash
+      - -c
+      - >-
+        pip install 'mlflow==3.1.*' 'sqlalchemy<2.1' psycopg2-binary boto3 &&
+        exec mlflow server --host 0.0.0.0 --port 5001
+        --backend-store-uri postgresql://mlflow:mlflow@mlflow-db:5432/mlflow
+        --default-artifact-root s3://mlflow-artifacts/
+        --serve-artifacts
     ports:
-      - '5001:5001'
+      - '127.0.0.1:5001:5001'   # 127.0.0.1 = reachable from this computer only
     environment:
       - AWS_ACCESS_KEY_ID=minioadmin
       - AWS_SECRET_ACCESS_KEY=minioadmin
       - MLFLOW_S3_ENDPOINT_URL=http://minio:9000
       - AWS_DEFAULT_REGION=us-east-1
+    volumes:
+      - pip-cache:/root/.cache/pip   # packages are downloaded once, not on every start
     depends_on:
       mlflow-db:
         condition: service_healthy   # don't start before Postgres accepts connections
@@ -58,8 +64,8 @@ services:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin
     ports:
-      - '9000:9000'
-      - '9001:9001'
+      - '127.0.0.1:9000:9000'
+      - '127.0.0.1:9001:9001'
     volumes:
       - minio-data:/data
     # No healthcheck: this minimal image has no shell, curl or mc to run one with.
@@ -105,7 +111,7 @@ services:
     # entrypoint.sh installs system + Python dependencies, then starts Streamlit
     command: bash /app/entrypoint.sh
     ports:
-      - '8501:8501'
+      - '127.0.0.1:8501:8501'
     networks:
       - airflow
       - default
@@ -116,8 +122,9 @@ services:
       - AWS_SECRET_ACCESS_KEY=minioadmin
       - AWS_DEFAULT_REGION=us-east-1
     volumes:
-      - ./ui:/app
+      - ./ui:/app:ro
       - ./include:/usr/local/airflow/include:ro
+      - pip-cache:/root/.cache/pip
     depends_on:
       - mlflow
       - minio
@@ -126,6 +133,7 @@ services:
 volumes:
   mlflow-db-volume:
   minio-data:
+  pip-cache:
 
 # No top-level "networks:" block on purpose: the "airflow" network is defined by the
 # Astro CLI's own compose file and is merged in automatically. Hard-coding its full

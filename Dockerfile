@@ -1,12 +1,10 @@
 FROM astrocrpublic.azurecr.io/runtime:3.0-5
 
-# Install additional system dependencies for ML libraries
+# LightGBM needs the OpenMP library. Nothing is compiled here: every Python package in
+# requirements.txt comes as a ready-made wheel, so no compilers are installed.
 USER root
-RUN apt-get update && apt-get install -y \
-    build-essential \
-    git \
-    gcc \
-    g++ \
+RUN apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 update \
+    && apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 install -y --no-install-recommends libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
 USER astro

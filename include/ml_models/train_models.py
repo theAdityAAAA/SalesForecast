@@ -45,6 +45,7 @@ class ModelTrainer:
         self.models = {}
         self.scalers = {}
         self.encoders = {}
+        self.best_params = {}  # tuned settings per model, logged to MLflow
         self.run_id = None  # MLflow run id of the last train_all_models() call
 
     def prepare_data(self, df: pd.DataFrame, target_col: str = 'sales',
@@ -187,9 +188,10 @@ class ModelTrainer:
             best_params = study.best_params
             best_params['random_state'] = 42
         else:
-            best_params = self.model_config['xgboost']['params']
+            best_params = dict(self.model_config['xgboost']['params'])
         
         best_params['early_stopping_rounds'] = 50
+        self.best_params['xgboost'] = dict(best_params)
         model = xgb.XGBRegressor(**best_params)
         model.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=True)
         
@@ -240,6 +242,7 @@ class ModelTrainer:
         else:
             best_params = self.model_config['lightgbm']['params']
         
+        self.best_params['lightgbm'] = dict(best_params)
         model = lgb.LGBMRegressor(**best_params)
         model.fit(X_train, y_train, eval_set=[(X_val, y_val)], 
                  callbacks=[lgb.early_stopping(50)])
@@ -333,7 +336,10 @@ class ModelTrainer:
         try:
             # Preprocess data
             X_train, X_val, X_test, y_train, y_val, y_test = self.preprocess_features(
-                train_df, val_df, test_df, target_col
+                train_df, val_df, test_df, target_col,
+                # store_id only groups the history. Leaving it out of the features lets the
+                # models work for stores they have never seen (any uploaded CSV).
+                exclude_cols=['date', 'store_id']
             )
             
             # Log data stats
@@ -350,6 +356,7 @@ class ModelTrainer:
             xgb_metrics = self.calculate_metrics(y_test, xgb_pred)
             
             self.mlflow_manager.log_metrics({f"xgboost_{k}": v for k, v in xgb_metrics.items()})
+            self.mlflow_manager.log_params({f"xgboost_{k}": v for k, v in self.best_params['xgboost'].items()})
             self.mlflow_manager.log_model(xgb_model, "xgboost", 
                                          input_example=X_train.iloc[:5])
             
@@ -375,6 +382,7 @@ class ModelTrainer:
             lgb_metrics = self.calculate_metrics(y_test, lgb_pred)
             
             self.mlflow_manager.log_metrics({f"lightgbm_{k}": v for k, v in lgb_metrics.items()})
+            self.mlflow_manager.log_params({f"lightgbm_{k}": v for k, v in self.best_params['lightgbm'].items()})
             self.mlflow_manager.log_model(lgb_model, "lightgbm",
                                          input_example=X_train.iloc[:5])
             

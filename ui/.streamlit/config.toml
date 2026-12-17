@@ -1,0 +1,19 @@
+[theme]
+base = "light"
+primaryColor = "#2b6cb0"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f5f5f5"
+textColor = "#222222"
+font = "sans serif"
+
+[server]
+# Largest CSV the app accepts, in MB (ten years of daily sales is well under 1 MB)
+maxUploadSize = 5
+
+[client]
+# Show visitors a short message, not code and file paths, if something breaks
+showErrorDetails = false
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false

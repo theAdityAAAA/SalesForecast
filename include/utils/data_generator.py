@@ -173,7 +173,8 @@ class RealisticSalesDataGenerator:
         
         # Add random flash sales
         n_flash_sales = int((self.end_date - self.start_date).days * 0.05)  # 5% of days
-        flash_dates = pd.date_range(self.start_date, self.end_date, periods=n_flash_sales)
+        # normalize(): evenly spaced dates carry a time of day and would never match a sales day
+        flash_dates = pd.date_range(self.start_date, self.end_date, periods=n_flash_sales).normalize()
         
         for date in flash_dates:
             promo_products = random.sample(list(self.all_products.keys()), k=random.randint(3, 8))
@@ -194,7 +195,8 @@ class RealisticSalesDataGenerator:
         for store_id, store_info in self.stores.items():
             # Random store closures (weather, technical issues)
             n_closures = random.randint(2, 5)
-            closure_dates = pd.date_range(self.start_date, self.end_date, periods=n_closures)
+            n_days = (self.end_date - self.start_date).days + 1
+            closure_dates = [self.start_date + timedelta(days=d) for d in random.sample(range(n_days), n_closures)]
             
             for date in closure_dates:
                 events.append({

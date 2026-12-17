@@ -10,6 +10,7 @@ import yaml
 import pandas as pd
 import numpy as np
 from datetime import datetime
+from importlib.metadata import version
 import logging
 import joblib
 from .service_discovery import get_mlflow_endpoint, get_minio_endpoint
@@ -74,38 +75,44 @@ class MLflowManager:
         for key, value in metrics.items():
             mlflow.log_metric(key, value, step=step)
     
-    def log_model(self, model, model_name: str, input_example: Optional[pd.DataFrame] = None,
-                  signature: Optional[Any] = None, registered_model_name: Optional[str] = None):
+    def log_model(self, model, model_name: str, input_example: Optional[pd.DataFrame] = None):
         """
-        Log model to MLflow with compatibility for different versions.
-        Falls back to saving models as artifacts if MLflow model logging fails.
+        Save a model to the active run.
+
+        Every model is stored as models/<name>/<name>_model.pkl, which the Streamlit app loads.
+        XGBoost and LightGBM are also logged in MLflow's own format, because the Model Registry
+        only accepts that. Errors are raised: a run without its models must not look successful.
         """
-        try:
-            # Save model to a temporary file first
-            import tempfile
-            with tempfile.TemporaryDirectory() as tmpdir:
-                model_path = os.path.join(tmpdir, f"{model_name}_model.pkl")
-                joblib.dump(model, model_path)
-                
-                # Log as artifact
-                mlflow.log_artifact(model_path, artifact_path=f"models/{model_name}")
-                logger.info(f"Successfully saved {model_name} model as artifact")
-                
-                # Also save metadata
-                metadata = {
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_path = os.path.join(tmpdir, f"{model_name}_model.pkl")
+            joblib.dump(model, model_path)
+            mlflow.log_artifact(model_path, artifact_path=f"models/{model_name}")
+
+            metadata_path = os.path.join(tmpdir, f"{model_name}_metadata.yaml")
+            with open(metadata_path, 'w') as f:
+                yaml.dump({
                     "model_type": model_name,
                     "framework": type(model).__module__,
                     "class": type(model).__name__,
                     "timestamp": datetime.now().isoformat()
-                }
-                metadata_path = os.path.join(tmpdir, f"{model_name}_metadata.yaml")
-                with open(metadata_path, 'w') as f:
-                    yaml.dump(metadata, f)
-                mlflow.log_artifact(metadata_path, artifact_path=f"models/{model_name}")
-                
-        except Exception as e:
-            logger.error(f"Failed to log model {model_name}: {e}")
-            # Don't fail the entire run, just log the error
+                }, f)
+            mlflow.log_artifact(metadata_path, artifact_path=f"models/{model_name}")
+
+        flavor = {"xgboost": mlflow.xgboost, "lightgbm": mlflow.lightgbm}.get(model_name)
+        if flavor is not None:
+            flavor.log_model(
+                model,
+                name=self.registry_artifact_name(model_name),
+                input_example=input_example,
+                pip_requirements=[f"{pkg}=={version(pkg)}" for pkg in (model_name, "scikit-learn", "numpy", "pandas")],
+            )
+        logger.info(f"Saved {model_name} model")
+
+    @staticmethod
+    def registry_artifact_name(model_name: str) -> str:
+        """Name of the MLflow-format model inside a run (used in runs:/<id>/<name>)"""
+        return f"{model_name}_model"
     
     def log_artifacts(self, artifact_path: str):
         mlflow.log_artifacts(artifact_path)
@@ -159,25 +166,23 @@ class MLflowManager:
             else:
                 raise ValueError(f"Cannot load model from {model_uri}")
     
-    def register_model(self, run_id: str, model_name: str, artifact_path: str) -> str:
-        """Register model if possible, otherwise return run_id as version"""
-        try:
-            model_uri = f"runs:/{run_id}/{artifact_path}"
-            model_version = mlflow.register_model(model_uri, f"{self.registry_name}_{model_name}")
-            return model_version.version
-        except:
-            logger.warning(f"Model registration not available, using run_id as version")
-            return run_id
+    def register_model(self, run_id: str, model_name: str) -> str:
+        """Add the run's model to the Model Registry and return its version number"""
+        model_uri = f"runs:/{run_id}/{self.registry_artifact_name(model_name)}"
+        model_version = mlflow.register_model(model_uri, f"{self.registry_name}_{model_name}")
+        return str(model_version.version)
     
     def transition_model_stage(self, model_name: str, version: str, stage: str):
-        try:
-            self.client.transition_model_version_stage(
-                name=f"{self.registry_name}_{model_name}",
-                version=version,
-                stage=stage
-            )
-        except:
-            logger.warning(f"Model stage transition not available")
+        """Mark a version with a stage, archiving the version that had it before.
+
+        MLflow is replacing stages with aliases, so the matching alias (e.g. "production") is
+        set too; that is what the MLflow website shows.
+        """
+        name = f"{self.registry_name}_{model_name}"
+        self.client.transition_model_version_stage(
+            name=name, version=version, stage=stage, archive_existing_versions=True
+        )
+        self.client.set_registered_model_alias(name, stage.lower(), version)
     
     def get_latest_model_version(self, model_name: str, stage: Optional[str] = None) -> Dict[str, Any]:
         try:

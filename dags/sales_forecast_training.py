@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 from airflow.decorators import dag, task
+from airflow.exceptions import AirflowFailException
 from airflow.operators.bash import BashOperator
 import pandas as pd
 import os
@@ -25,10 +26,30 @@ default_args = {
 }
 
 
+DATA_DIR = "/tmp/sales_data"
+
+
+def generate_data():
+    """Generate three years of sales data and return the file paths by data type"""
+    import random
+    import numpy as np
+    from utils.data_generator import RealisticSalesDataGenerator
+
+    # Same data on every run, so runs can be compared with each other
+    random.seed(42)
+    np.random.seed(42)
+
+    generator = RealisticSalesDataGenerator(
+        start_date="2019-01-01", end_date="2021-12-31"
+    )
+    return generator.generate_sales_data(output_dir=DATA_DIR)
+
+
 @dag(
     schedule="@weekly",
     start_date=datetime(2025, 7, 22),
     catchup=False,
+    max_active_runs=1,  # runs share /tmp/sales_data, so they must not overlap
     default_args=default_args,
     description="Train sales forecasting models",
     tags=["ml", "training", "sales"],
@@ -36,33 +57,27 @@ default_args = {
 def sales_forecast_training():
     @task()
     def extract_data_task():
-        from utils.data_generator import RealisticSalesDataGenerator
-
-        data_output_dir = "/tmp/sales_data"
-        generator = RealisticSalesDataGenerator(
-            start_date="2021-01-01", end_date="2021-12-31"
-        )
         print("Generating realistic sales data...")
-        file_paths = generator.generate_sales_data(output_dir=data_output_dir)
+        file_paths = generate_data()
         total_files = sum(len(paths) for paths in file_paths.values())
         print(f"Generated {total_files} files:")
         for data_type, paths in file_paths.items():
             print(f"  - {data_type}: {len(paths)} files")
         return {
-            "data_output_dir": data_output_dir,
+            "data_output_dir": DATA_DIR,
             "file_paths": file_paths,
             "total_files": total_files,
         }
 
     @task()
     def validate_data_task(extract_result):
-        import glob
-
         file_paths = extract_result["file_paths"]
         total_rows = 0
         issues_found = []
+        if not file_paths.get("sales"):
+            raise AirflowFailException("No sales files were generated")
         print(f"Validating {len(file_paths['sales'])} sales files...")
-        for i, sales_file in enumerate(file_paths["sales"][:10]):
+        for i, sales_file in enumerate(file_paths["sales"]):
             df = pd.read_parquet(sales_file)
             if i == 0:
                 print(f"Sales data columns: {df.columns.tolist()}")
@@ -79,7 +94,10 @@ def sales_forecast_training():
             missing_cols = set(required_cols) - set(df.columns)
             if missing_cols:
                 issues_found.append(f"Missing columns in {sales_file}: {missing_cols}")
+                continue
             total_rows += len(df)
+            if df[required_cols].isnull().any().any():
+                issues_found.append(f"Missing values in {sales_file}")
             if df["quantity_sold"].min() < 0:
                 issues_found.append(f"Negative quantities in {sales_file}")
             if df["revenue"].min() < 0:
@@ -91,7 +109,7 @@ def sales_forecast_training():
                 print(f"{data_type} data shape: {df.shape}")
                 print(f"{data_type} columns: {df.columns.tolist()}")
         validation_summary = {
-            "total_files_validated": len(file_paths["sales"][:10]),
+            "total_files_validated": len(file_paths["sales"]),
             "total_rows": total_rows,
             "issues_found": len(issues_found),
             "issues": issues_found[:5],
@@ -100,17 +118,23 @@ def sales_forecast_training():
             print(f"Validation completed with {len(issues_found)} issues:")
             for issue in issues_found[:5]:
                 print(f"  - {issue}")
-        else:
-            print(f"Validation passed! Total rows: {total_rows}")
+            # Stop here (no retries: the same files would fail again) instead of training on bad data
+            raise AirflowFailException(
+                f"Data validation failed with {len(issues_found)} issue(s): {issues_found[:5]}"
+            )
+        print(f"Validation passed! Total rows: {total_rows}")
         return validation_summary
 
     @task()
     def train_models_task(extract_result, validation_summary):
         file_paths = extract_result["file_paths"]
+        # The files live in the container's /tmp, so a retry after a restart finds them gone
+        if not all(os.path.exists(f) for paths in file_paths.values() for f in paths):
+            print("Temporary data files are missing, generating them again...")
+            file_paths = generate_data()
         print("Loading sales data from multiple files...")
         sales_dfs = []
-        # Use the full year of daily files: with only ~50 days, the 30-day lag/rolling
-        # features leave very little usable history and the test set is tiny.
+        # Three years, so the model sees every season (e.g. the Nov-Dec peak) more than once
         for i, sales_file in enumerate(file_paths["sales"]):
             df = pd.read_parquet(sales_file)
             sales_dfs.append(df)
@@ -147,32 +171,21 @@ def sales_forecast_training():
                 how="left",
             )
             daily_sales["has_promotion"] = daily_sales["has_promotion"].fillna(0)
-        if file_paths.get("customer_traffic"):
-            traffic_dfs = []
-            for traffic_file in file_paths["customer_traffic"]:
-                traffic_dfs.append(pd.read_parquet(traffic_file))
-            traffic_df = pd.concat(traffic_dfs, ignore_index=True)
-            traffic_summary = (
-                traffic_df.groupby(["date", "store_id"])
-                .agg({"customer_traffic": "sum", "is_holiday": "max"})
-                .reset_index()
-            )
-            daily_sales = daily_sales.merge(
-                traffic_summary, on=["date", "store_id"], how="left"
-            )
+        if "has_promotion" not in daily_sales.columns:  # optional input was not available
+            daily_sales["has_promotion"] = 0
         print(f"Final training data shape: {daily_sales.shape}")
         print(f"Columns: {daily_sales.columns.tolist()}")
         trainer = ModelTrainer()
         # quantity_sold and profit are deliberately left out: they are outcomes of the same
         # day's sales (unknown when forecasting), so using them as features leaks the target.
+        # customer_traffic is left out for the same reason: tomorrow's visitors are unknown.
+        # With it the test error looked like 8%, but real 30-day forecasts were 50% off.
         store_daily_sales = (
             daily_sales.groupby(["date", "store_id"])
             .agg(
                 {
                     "sales": "sum",
                     "has_promotion": "mean",
-                    "customer_traffic": "first",
-                    "is_holiday": "first",
                 }
             )
             .reset_index()
@@ -191,6 +204,15 @@ def sales_forecast_training():
         results = trainer.train_all_models(
             train_df, val_df, test_df, target_col="sales", use_optuna=True
         )
+        from forecasting.backtest import backtest
+
+        backtest_metrics = backtest(
+            trainer, store_daily_sales, first_date=test_df["date"].min() + timedelta(days=1)
+        )
+        client = MLflowManager().client
+        for metric, value in backtest_metrics.items():
+            client.log_metric(trainer.run_id, metric, value)
+            print(f"{metric}: {value:.2f}")
         for model_name, model_results in results.items():
             if "metrics" in model_results:
                 print(f"\n{model_name} metrics:")
@@ -212,6 +234,7 @@ def sales_forecast_training():
         return {
             "training_results": serializable_results,
             "mlflow_run_id": trainer.run_id,
+            "backtest": backtest_metrics,
         }
 
     @task()
@@ -225,6 +248,8 @@ def sales_forecast_training():
                 if model_results["metrics"]["rmse"] < best_rmse:
                     best_rmse = model_results["metrics"]["rmse"]
                     best_model_name = model_name
+        if best_model_name is None:
+            raise AirflowFailException("No model produced a valid RMSE")
         print(f"Best model: {best_model_name} with RMSE: {best_rmse:.4f}")
         # Register the models from the run this DAG just trained. (Metrics are logged as
         # xgboost_rmse / lightgbm_rmse / ensemble_rmse, there is no plain "rmse" metric.)
@@ -237,15 +262,11 @@ def sales_forecast_training():
 
     @task()
     def register_best_model_task(evaluation_result):
-        evaluation_result["best_model"]
         run_id = evaluation_result["best_run_id"]
         mlflow_manager = MLflowManager()
         model_versions = {}
         for model_name in ["xgboost", "lightgbm"]:
-            # Models are logged under models/<name>/ in the run's artifacts
-            version = mlflow_manager.register_model(
-                run_id, model_name, f"models/{model_name}"
-            )
+            version = mlflow_manager.register_model(run_id, model_name)
             model_versions[model_name] = version
             print(f"Registered {model_name} version: {version}")
         return model_versions
@@ -282,15 +303,15 @@ def sales_forecast_training():
                 ),
             },
             "model_performance": {},
+            "backtest": training_result.get("backtest", {}),
         }
         if results:
             for model_name, model_results in results.items():
                 if "metrics" in model_results:
                     report["model_performance"][model_name] = model_results["metrics"]
-        import json
-
-        with open("/tmp/performance_report.json", "w") as f:
-            json.dump(report, f, indent=2)
+        # Keep the report with the run in MLflow (a file in /tmp would be lost)
+        run_id = training_result["mlflow_run_id"]
+        MLflowManager().client.log_dict(run_id, report, "reports/performance_report.json")
         print("Performance report generated")
         print(f"Models trained: {list(report['model_performance'].keys())}")
         return report
@@ -305,9 +326,11 @@ def sales_forecast_training():
     report = generate_performance_report_task(training_result, validation_summary)
     cleanup = BashOperator(
         task_id="cleanup",
-        bash_command="rm -rf /tmp/sales_data /tmp/performance_report.json || true",
+        bash_command=f"rm -rf {DATA_DIR}",
+        trigger_rule="all_done",  # also free the disk space when training failed
     )
-    report >> cleanup
+    # Directly after training, so a failure in any other branch still fails the whole run
+    training_result >> cleanup
 
 
 sales_forecast_training_dag = sales_forecast_training()
